@@ -1311,13 +1311,14 @@ export default function BTCChart() {
 				try {
 					chart.remove();
 				} catch (e) {
-					if (e instanceof Error && e.message === "Object is disposed") {
-						return;
+					if (!(e instanceof Error && e.message === "Object is disposed")) {
+						throw e;
 					}
-					throw e;
 				}
 				chart = undefined;
 				candlestickSeries = undefined;
+				volumeSeries = undefined;
+				markersPrimitive = undefined;
 			}
 		};
 	});
