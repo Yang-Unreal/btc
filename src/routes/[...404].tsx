@@ -1,11 +1,12 @@
 import { Title } from "@solidjs/meta";
-import { HttpStatusCode } from "@solidjs/start";
+import { httpStatus } from "@solidjs/web";
 
 export default function NotFound() {
+	httpStatus(404);
+
 	return (
 		<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16">
 			<Title>Not Found</Title>
-			<HttpStatusCode code={404} />
 			<div class="text-center">
 				<h1 class="text-6xl font-black text-white mb-4">404</h1>
 				<p class="text-2xl font-bold text-slate-400 mb-8">Page Not Found</p>

@@ -1,5 +1,4 @@
-import { json } from "@solidjs/router";
-import type { APIEvent } from "@solidjs/start/server";
+import type { APIHandler } from "filesystem-routing/api";
 
 // Define types for Yahoo Finance API response
 interface YahooChartMeta {
@@ -43,10 +42,8 @@ async function fetchYahooPrice(symbol: string) {
 	const url2 = `https://query2.finance.yahoo.com/v8/finance/chart/${symbol}?interval=1d&range=1d`;
 
 	try {
-		// Try primary host
 		let res = await fetch(url1, { headers: FETCH_HEADERS });
 
-		// Fallback to secondary host if primary blocked
 		if (!res.ok) {
 			res = await fetch(url2, { headers: FETCH_HEADERS });
 		}
@@ -69,12 +66,10 @@ function extractPrice(data: YahooChartData) {
 	const result = data.chart?.result?.[0];
 	if (!result) return null;
 
-	// Try Live Market Price first
 	if (result.meta?.regularMarketPrice) {
 		return result.meta.regularMarketPrice;
 	}
 
-	// Fallback to last closed candle if market is closed
 	const quotes = result.indicators?.quote?.[0];
 	if (quotes?.close?.length) {
 		const validCloses = quotes.close.filter(
@@ -88,8 +83,7 @@ function extractPrice(data: YahooChartData) {
 	return result.meta?.chartPreviousClose || null;
 }
 
-export async function GET({ request: _request }: APIEvent) {
-	// Fetch in parallel
+export const GET: APIHandler = async () => {
 	// ^TNX = 10 Year Treasury Yield
 	// DX=F = US Dollar Index Futures (Streams better than DX-Y.NYB)
 	// ZQ=F = 30 Day Fed Funds Futures
@@ -99,19 +93,16 @@ export async function GET({ request: _request }: APIEvent) {
 		fetchYahooPrice("ZQ=F"),
 	]);
 
-	// Derived Calculations
-
 	// Implied Rate = 100 - Futures Price (e.g. 95.50 -> 4.50%)
 	const impliedFedRate = fedFutures ? 100 - fedFutures : null;
 
 	// Real Rate = 10Y Yield - 2.5% (Approx Inflation Anchor)
 	const realRate = us10y ? us10y - 2.5 : null;
 
-	// Return JSON structure expected by frontend
-	return json({
+	return Response.json({
 		us10y,
 		dxy,
 		impliedFedRate,
 		realRate,
 	});
-}
+};

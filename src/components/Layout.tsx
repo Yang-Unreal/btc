@@ -1,4 +1,5 @@
-import { type Component, children, type JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
+import { type Component, children } from "solid-js";
 import GlobalNav from "./GlobalNav";
 
 interface LayoutProps {

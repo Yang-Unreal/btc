@@ -1,11 +1,11 @@
 import { Title } from "@solidjs/meta";
-import { clientOnly } from "@solidjs/start";
-import { onMount } from "solid-js";
+import { clientOnly } from "@solidjs/web";
+import { onSettled } from "solid-js";
 
 const BTCChart = clientOnly(() => import("~/components/BTCChart"));
 
 export default function Home() {
-	onMount(() => {
+	onSettled(() => {
 		if ("scrollRestoration" in history) {
 			history.scrollRestoration = "manual";
 		}
@@ -20,7 +20,15 @@ export default function Home() {
 			<div class="space-y-16">
 				{/* 1. Technical Analysis */}
 				<section>
-					<BTCChart />
+					<BTCChart
+						fallback={
+							<div class="directive-card h-[calc(100vh-10rem)] flex items-center justify-center bg-[#0b0e14]">
+								<span class="text-[10px] font-bold text-indigo-400 uppercase tracking-[0.3em]">
+									Initializing Chart Terminal
+								</span>
+							</div>
+						}
+					/>
 				</section>
 			</div>
 		</div>

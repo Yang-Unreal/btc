@@ -238,11 +238,14 @@ async function checkTimeframe(tf: string): Promise<void> {
 	}
 }
 
-let started = false;
+const BIG_CANDLE_STARTED_KEY = "__btc_big_candle_monitor_started__";
 
 export function startBigCandleMonitor(): void {
-	if (started) return;
-	started = true;
+	const g = globalThis as typeof globalThis & {
+		[BIG_CANDLE_STARTED_KEY]?: boolean;
+	};
+	if (g[BIG_CANDLE_STARTED_KEY]) return;
+	g[BIG_CANDLE_STARTED_KEY] = true;
 	for (const tf of TIMEFRAMES) {
 		const pollMs = pollIntervalFor(tf);
 		console.log(
@@ -259,4 +262,9 @@ export function startBigCandleMonitor(): void {
 	}
 }
 
-startBigCandleMonitor();
+if (
+	typeof process !== "undefined" &&
+	process.argv[1]?.includes("big-candle-alert")
+) {
+	startBigCandleMonitor();
+}

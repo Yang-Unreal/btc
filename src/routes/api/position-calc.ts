@@ -1,34 +1,36 @@
-import { json } from "@solidjs/router";
+import type { APIHandler } from "filesystem-routing/api";
 import { db, loadPositionCalculator, savePositionCalculator } from "~/lib/db";
 
-export async function GET() {
+export const GET: APIHandler = async () => {
 	try {
 		if (!db) {
-			return json({ error: "Database unavailable" }, { status: 503 });
+			return Response.json({ error: "Database unavailable" }, { status: 503 });
 		}
 		const data = await loadPositionCalculator();
-		return json(data);
+		return Response.json(data);
 	} catch (error) {
 		console.error("API Error - Failed to load position calculator:", error);
-		return json({ error: "Database error" }, { status: 500 });
+		return Response.json({ error: "Database error" }, { status: 500 });
 	}
-}
+};
 
-export async function POST(event: { request: Request }) {
+export const POST: APIHandler = async ({ request }) => {
 	try {
 		if (!db) {
-			return json({ error: "Database unavailable" }, { status: 503 });
+			return Response.json({ error: "Database unavailable" }, { status: 503 });
 		}
 
-		const data = await event.request.json();
+		const data = await request.json();
 		const success = await savePositionCalculator(data);
 		if (success) {
-			return json({ success: true });
-		} else {
-			return json({ error: "Failed to save" }, { status: 500 });
+			return Response.json({ success: true });
 		}
+		return Response.json({ error: "Failed to save" }, { status: 500 });
 	} catch (error) {
 		console.error("API Error - Failed to save position calculator:", error);
-		return json({ error: "Internal Server Error" }, { status: 500 });
+		return Response.json(
+			{ error: "Internal Server Error" },
+			{ status: 500 },
+		);
 	}
-}
+};

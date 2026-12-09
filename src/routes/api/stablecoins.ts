@@ -1,4 +1,4 @@
-import { json } from "@solidjs/router";
+import type { APIHandler } from "filesystem-routing/api";
 
 // DefiLlama Stablecoins API - Free and reliable
 interface StablecoinData {
@@ -23,7 +23,7 @@ interface DefiLlamaResponse {
 	peggedAssets: StablecoinData[];
 }
 
-export async function GET() {
+export const GET: APIHandler = async () => {
 	try {
 		const response = await fetch(
 			"https://stablecoins.llama.fi/stablecoins?includePrices=false",
@@ -36,7 +36,7 @@ export async function GET() {
 
 		if (!response.ok) {
 			console.error(`DefiLlama API Error: ${response.status}`);
-			return json({ error: "API Error" }, { status: 500 });
+			return Response.json({ error: "API Error" }, { status: 500 });
 		}
 
 		const data: DefiLlamaResponse = await response.json();
@@ -88,7 +88,7 @@ export async function GET() {
 			signalLabel = "Redeeming";
 		}
 
-		return json({
+		return Response.json({
 			usdt: {
 				supply: usdtSupply,
 				change1d: ((usdtSupply - usdtPrevDay) / usdtPrevDay) * 100,
@@ -109,6 +109,9 @@ export async function GET() {
 		});
 	} catch (error) {
 		console.error("Stablecoin API Error:", error);
-		return json({ error: "Failed to fetch stablecoin data" }, { status: 500 });
+		return Response.json(
+			{ error: "Failed to fetch stablecoin data" },
+			{ status: 500 },
+		);
 	}
-}
+};

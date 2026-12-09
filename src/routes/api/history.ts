@@ -1,5 +1,4 @@
-import { json } from "@solidjs/router";
-import type { APIEvent } from "@solidjs/start/server";
+import type { APIHandler } from "filesystem-routing/api";
 import { apiCache, CACHE_DURATIONS } from "../../lib/cache";
 import { HL_INTERVAL_MAP } from "../../lib/constants";
 import type { Interval } from "../../lib/types";
@@ -124,7 +123,7 @@ async function fetchHLCandles(
 	return mapped;
 }
 
-export async function GET({ request }: APIEvent) {
+export const GET: APIHandler = async ({ request }) => {
 	const url = new URL(request.url);
 	const interval = url.searchParams.get("interval") || "1h";
 	const currency = url.searchParams.get("currency") || "USD";
@@ -139,7 +138,7 @@ export async function GET({ request }: APIEvent) {
 	const cachedData = apiCache.get(cacheKey);
 
 	if (cachedData) {
-		return json(cachedData);
+		return Response.json(cachedData);
 	}
 
 	try {
@@ -167,7 +166,7 @@ export async function GET({ request }: APIEvent) {
 			}
 
 			apiCache.set(cacheKey, filtered, CACHE_DURATIONS.HISTORICAL_DATA);
-			return json(filtered);
+			return Response.json(filtered);
 		}
 
 		// Initial load: fetch ~3000 candles ending now
@@ -227,17 +226,16 @@ export async function GET({ request }: APIEvent) {
 		}
 
 		apiCache.set(cacheKey, finalData, CACHE_DURATIONS.HISTORICAL_DATA);
-		return json(finalData);
+		return Response.json(finalData);
 	} catch (error) {
 		console.error("Hyperliquid History API Error:", error);
 		const stale = apiCache.getStale(cacheKey);
 		if (stale) {
-			// console.log(`[History] Using stale cache for ${cacheKey}`);
-			return json(stale);
+			return Response.json(stale);
 		}
-		return json({ error: "Internal Server Error" }, { status: 500 });
+		return Response.json({ error: "Internal Server Error" }, { status: 500 });
 	}
-}
+};
 
 /** Convert a Hyperliquid interval string to approximate milliseconds for pagination. */
 function intervalToMs(hlInterval: string): number {

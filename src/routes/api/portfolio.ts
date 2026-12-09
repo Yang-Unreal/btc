@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { json } from "@solidjs/router";
+import type { APIHandler } from "filesystem-routing/api";
 
 const DATA_FILE = join(process.cwd(), "src", "data", "portfolio.json");
 
@@ -28,7 +28,7 @@ interface PortfolioData {
 	balance?: string;
 }
 
-export async function GET() {
+export const GET: APIHandler = async () => {
 	try {
 		let rawData: PortfolioData = { transactions: [], favorites: [] };
 		try {
@@ -41,12 +41,8 @@ export async function GET() {
 		if (!rawData.transactions) rawData.transactions = [];
 		if (!rawData.favorites) rawData.favorites = [];
 
-		// console.log("Loading portfolio from:", DATA_FILE);
-		// console.log("Raw transactions count:", rawData.transactions.length);
-
 		const holdings: Record<string, AssetHolding> = {};
 
-		// Compute Aggregates from History
 		// Sort Ascending for calculation
 		const sorted = [...rawData.transactions].sort(
 			(a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
@@ -68,26 +64,21 @@ export async function GET() {
 				const cost = tx.amount * tx.price + (tx.fee || 0);
 				h.totalCost += cost;
 				h.amount += tx.amount;
-				h.averageBuyPrice = h.totalCost / h.amount; // Weighted Avg
+				h.averageBuyPrice = h.totalCost / h.amount;
 			} else if (tx.type === "SELL") {
-				// Reduce amount
 				h.amount -= tx.amount;
-				if (h.amount < 0) h.amount = 0; // Sanity check
+				if (h.amount < 0) h.amount = 0;
 
-				// Cost Basis reduction
-				// Cost removed = amount sold * average buy price
-				// Note: Fees on SELL are expenses, they increase realized LOSS or decrease GAIN.
 				const costBasisRemoved = tx.amount * h.averageBuyPrice;
 				h.totalCost -= costBasisRemoved;
 
-				// Realized PnL = Proceeds - Cost Basis - Fee
 				const proceeds = tx.amount * tx.price;
 				const pnl = proceeds - costBasisRemoved - (tx.fee || 0);
 				h.realizedPnL += pnl;
 			}
 		}
 
-		return json({
+		return Response.json({
 			transactions: rawData.transactions,
 			holdings,
 			favorites: rawData.favorites,
@@ -95,11 +86,14 @@ export async function GET() {
 		});
 	} catch (e) {
 		console.error(e);
-		return json({ error: "Failed to fetch portfolio" }, { status: 500 });
+		return Response.json(
+			{ error: "Failed to fetch portfolio" },
+			{ status: 500 },
+		);
 	}
-}
+};
 
-export async function POST({ request }: { request: Request }) {
+export const POST: APIHandler = async ({ request }) => {
 	try {
 		const body = await request.json();
 		const { type, ticker, amount, price, fee = 0 } = body;
@@ -122,32 +116,28 @@ export async function POST({ request }: { request: Request }) {
 				rawData.favorites.push(ticker);
 			}
 		} else if (type === "DELETE") {
-			// Delete transaction by ID
 			const { id } = body;
 			rawData.transactions = rawData.transactions.filter((tx) => tx.id !== id);
 		} else if (type === "UPDATE_BALANCE") {
-			// Update account balance
 			rawData.balance = String(body.balance || "10000");
 		} else if (type === "UPDATE") {
-			// Update existing transaction
-			const { id, ticker, txType, amount, price, fee } = body;
+			const { id, ticker: nextTicker, txType, amount: amt, price: px, fee: f } =
+				body;
 			const txIndex = rawData.transactions.findIndex((tx) => tx.id === id);
 			if (txIndex !== -1) {
 				rawData.transactions[txIndex] = {
 					...rawData.transactions[txIndex],
-					ticker,
+					ticker: nextTicker,
 					type: txType,
-					amount: Number(amount),
-					price: Number(price),
-					fee: Number(fee),
+					amount: Number(amt),
+					price: Number(px),
+					fee: Number(f),
 				};
 			}
-			// Re-sort after update
 			rawData.transactions.sort(
 				(a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
 			);
 		} else {
-			// BUY / SELL logic
 			const newTx: Transaction = {
 				id: randomUUID(),
 				date: new Date().toISOString(),
@@ -159,7 +149,6 @@ export async function POST({ request }: { request: Request }) {
 			};
 
 			rawData.transactions.push(newTx);
-			// Sort by date desc for storage/display
 			rawData.transactions.sort(
 				(a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
 			);
@@ -167,9 +156,12 @@ export async function POST({ request }: { request: Request }) {
 
 		await writeFile(DATA_FILE, JSON.stringify(rawData, null, 2));
 
-		return json({ success: true });
+		return Response.json({ success: true });
 	} catch (e) {
 		console.error(e);
-		return json({ error: "Failed to update portfolio" }, { status: 500 });
+		return Response.json(
+			{ error: "Failed to update portfolio" },
+			{ status: 500 },
+		);
 	}
-}
+};

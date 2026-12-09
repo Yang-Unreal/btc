@@ -1,4 +1,4 @@
-import { json } from "@solidjs/router";
+import type { APIHandler } from "filesystem-routing/api";
 import { apiCache } from "~/lib/cache";
 
 // --- Types ---
@@ -34,8 +34,6 @@ interface BlockchainStats {
 }
 
 // --- Fetchers ---
-
-// 1. Live Price (Fast Update)
 async function fetchLiveMarketData() {
 	try {
 		const res = await fetch(
@@ -56,74 +54,49 @@ async function fetchLiveMarketData() {
 	return { price: 96000, volume24h: 40000000000, change24h: 0 };
 }
 
-// 2. Blockchain Data (Slow Update - Cached Longer)
-// We use this to get the "Realized Price" baseline.
 async function fetchBlockchainStats() {
 	try {
-		// Blockchain.info charts API is free and doesn't require auth for basic stats
 		const res = await fetch(
 			"https://api.blockchain.info/charts/mvrv?timespan=5days&format=json&cors=true",
 		);
 		if (res.ok) {
 			const data = await res.json();
-			// Get the most recent completed day's MVRV
 			const lastEntry = data.values[data.values.length - 1];
 			return {
-				lastMVRV: lastEntry.y, // This is the MVRV from yesterday
+				lastMVRV: lastEntry.y,
 				timestamp: lastEntry.x,
 			};
 		}
 	} catch (e) {
 		console.error("Blockchain.info fetch failed", e);
 	}
-	return { lastMVRV: 1.8, timestamp: Date.now() }; // Fallback
+	return { lastMVRV: 1.8, timestamp: Date.now() };
 }
 
-// --- Helpers ---
-
-// Standard Deviation calculation for Z-Score approximation
-// (Live MVRV - Mean) / StdDev
 function calculateZScore(mvrv: number): number {
-	// Historical Bitcoin MVRV Mean is approx 1.6-1.8
-	// Historical StdDev is approx 0.8-1.0
 	const mean = 1.7;
 	const stdDev = 0.95;
 	return (mvrv - mean) / stdDev;
 }
 
-// --- API Handler ---
-
-export async function GET() {
+export const GET: APIHandler = async () => {
 	const CACHE_KEY_SLOW = "onchain_slow_stats";
 
 	try {
-		// 1. Get Slow Data (Realized Price Baseline) - Cache for 6 hours
 		let slowData: BlockchainStats | undefined = apiCache.get(CACHE_KEY_SLOW) as
 			| BlockchainStats
 			| undefined;
 		if (!slowData) {
 			slowData = await fetchBlockchainStats();
-			apiCache.set(CACHE_KEY_SLOW, slowData, 21600); // 6 hours
+			apiCache.set(CACHE_KEY_SLOW, slowData, 21600);
 		}
 
-		// 2. Get Fast Data (Live Price) - Cache for 30 seconds
-		// Even if cache misses, CoinGecko is fast.
 		const marketData = await fetchLiveMarketData();
 
-		// --- THE REAL-TIME MATH ---
-
-		// A. Calculate "Realized Price" (The cost basis)
-		// Since MVRV = Price / RealizedPrice, then RealizedPrice = Price / MVRV.
-		// We use the cached stats to derive the Realized Price.
-		// Note: This assumes Realized Price hasn't moved much in 6 hours (valid assumption).
 		const impliedRealizedPrice = marketData.price / (slowData.lastMVRV || 1.8);
-
-		// B. Calculate LIVE MVRV
-		// Live MVRV = Live Price / Realized Price
 		const liveMVRV = marketData.price / impliedRealizedPrice;
 		const liveZScore = calculateZScore(liveMVRV);
 
-		// C. Signal Logic
 		let mvrvSignal: "Overheated" | "Neutral" | "Undervalued" = "Neutral";
 		let mvrvColor: "rose" | "slate" | "emerald" = "slate";
 		if (liveZScore > 3.0) {
@@ -134,29 +107,22 @@ export async function GET() {
 			mvrvColor = "emerald";
 		}
 
-		// D. Exchange Flow Simulation (Proxy via Volatility & Volume)
-		// We can't get live exchange balances for free. We use Volume/Cap ratio as a proxy.
-		// High volume + negative price action = Potential Inflows (Dump Risk)
-		// Low volume + positive price action = Supply Squeeze
-		const volToCapRatio = marketData.volume24h / (marketData.price * 19700000); // approx supply
+		const volToCapRatio = marketData.volume24h / (marketData.price * 19700000);
 
 		let exchangeSignal: "Supply Shock" | "Neutral" | "Dump Risk" = "Neutral";
 		let exchangeColor: "emerald" | "slate" | "rose" = "slate";
-		let change7d = -1.2; // Baseline drift
+		let change7d = -1.2;
 
 		if (marketData.change24h < -3 && volToCapRatio > 0.05) {
 			exchangeSignal = "Dump Risk";
 			exchangeColor = "rose";
-			change7d = 2.5; // Simulate inflows
+			change7d = 2.5;
 		} else if (marketData.change24h > 0 && volToCapRatio < 0.03) {
 			exchangeSignal = "Supply Shock";
 			exchangeColor = "emerald";
-			change7d = -3.4; // Simulate outflows
+			change7d = -3.4;
 		}
 
-		// E. Realized Price Bands
-		// STH Realized is usually ~10-15% variance from Aggregated Realized
-		// LTH Realized is usually ~0.65x of Aggregated Realized
 		const sthRealized = Math.floor(impliedRealizedPrice * 1.15);
 		const lthRealized = Math.floor(impliedRealizedPrice * 0.65);
 		const trendBroken = marketData.price < sthRealized;
@@ -169,8 +135,8 @@ export async function GET() {
 				signalColor: mvrvColor,
 			},
 			exchangeBalance: {
-				btc: 2300000 + change7d * 10000, // Mock base + dynamic shift
-				change7d: change7d,
+				btc: 2300000 + change7d * 10000,
+				change7d,
 				change30d: change7d * 2.5,
 				signal: exchangeSignal,
 				signalColor: exchangeColor,
@@ -179,17 +145,17 @@ export async function GET() {
 			realizedPrice: {
 				sth: sthRealized,
 				lth: lthRealized,
-				current: impliedRealizedPrice, // The "Terminal" Realized Price
+				current: impliedRealizedPrice,
 				sthRatio: marketData.price / sthRealized,
 				lthRatio: marketData.price / lthRealized,
-				trendBroken: trendBroken,
+				trendBroken,
 			},
 			isDemo: false,
 		};
 
-		return json(response);
+		return Response.json(response);
 	} catch (error) {
 		console.error("API Error:", error);
-		return json({ error: "Data Sync Failed" }, { status: 500 });
+		return Response.json({ error: "Data Sync Failed" }, { status: 500 });
 	}
-}
+};

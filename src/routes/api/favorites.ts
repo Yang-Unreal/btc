@@ -1,46 +1,45 @@
-import { json } from "@solidjs/router";
-import { eq } from "drizzle-orm";
+import type { APIHandler } from "filesystem-routing/api";
 import { db } from "~/lib/db";
 import { favorites } from "~/lib/db/schema";
 
-export async function GET() {
+export const GET: APIHandler = async () => {
 	try {
 		if (!db) {
-			return json({ error: "Database unavailable" }, { status: 503 });
+			return Response.json({ error: "Database unavailable" }, { status: 503 });
 		}
 		const rows = await db.select().from(favorites);
 		const symbols = rows.map((r) => r.symbol);
-		return json({ favorites: symbols });
+		return Response.json({ favorites: symbols });
 	} catch (e) {
 		console.error("Failed to load favorites:", e);
-		return json({ error: "Database error" }, { status: 500 });
+		return Response.json({ error: "Database error" }, { status: 500 });
 	}
-}
+};
 
-export async function POST(event: { request: Request }) {
+export const POST: APIHandler = async ({ request }) => {
 	try {
 		if (!db) {
-			return json({ error: "Database unavailable" }, { status: 503 });
+			return Response.json({ error: "Database unavailable" }, { status: 503 });
 		}
 
-		const body = await event.request.json();
+		const body = await request.json();
 		const { symbols } = body as { symbols?: string[] };
 
 		if (!Array.isArray(symbols)) {
-			return json({ error: "Invalid payload" }, { status: 400 });
+			return Response.json({ error: "Invalid payload" }, { status: 400 });
 		}
 
 		await db.delete(favorites);
 
 		if (symbols.length > 0) {
-			await db.insert(favorites).values(
-				symbols.map((symbol) => ({ symbol })),
-			);
+			await db
+				.insert(favorites)
+				.values(symbols.map((symbol) => ({ symbol })));
 		}
 
-		return json({ success: true });
+		return Response.json({ success: true });
 	} catch (e) {
 		console.error("Failed to save favorites:", e);
-		return json({ error: "Database error" }, { status: 500 });
+		return Response.json({ error: "Database error" }, { status: 500 });
 	}
-}
+};

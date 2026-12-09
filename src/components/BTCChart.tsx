@@ -1,4 +1,4 @@
-import { createQuery } from "@tanstack/solid-query";
+import type { JSX } from "@solidjs/web";
 import {
 	type CandlestickData,
 	CandlestickSeries,
@@ -15,14 +15,16 @@ import {
 } from "lightweight-charts";
 import {
 	createEffect,
+	createMemo,
 	createSignal,
+	Errored,
 	For,
-	onCleanup,
-	onMount,
+	isPending,
+	Loading,
+	onSettled,
 	Show,
 	untrack,
 } from "solid-js";
-import type { JSX } from "solid-js";
 import { HL_INTERVAL_MAP, SUPPORTED_ASSETS } from "../lib/constants";
 import { formatCryptoPrice } from "../lib/format";
 import type { AssetConfig, Interval } from "../lib/types";
@@ -31,7 +33,6 @@ type BTCData = CandlestickData<UTCTimestamp> & {
 	volume?: number;
 };
 
-// ... [Existing Interfaces for TooltipData, FNGData, etc. remain unchanged] ...
 interface TooltipData {
 	x: number;
 	y: number;
@@ -66,7 +67,9 @@ interface ISeriesMarkersPrimitive {
 	setMarkers(markers: SeriesMarker<UTCTimestamp>[]): void;
 }
 
-// ... [Icons remain unchanged] ...
+const HISTORY_CACHE_TTL_MS = 5 * 60 * 1000;
+const historyCache = new Map<string, { data: BTCData[]; timestamp: number }>();
+
 const IconPulse = () => (
 	<span class="relative flex h-2.5 w-2.5 mr-2">
 		<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -114,18 +117,15 @@ export default function BTCChart() {
 	let candlestickSeries: ISeriesApi<"Candlestick"> | undefined;
 	let volumeSeries: ISeriesApi<"Histogram"> | undefined;
 	let markersPrimitive: ISeriesMarkersPrimitive | undefined;
-	let _chartDisposed = false;
-
-	// Indicator Series Refs
 
 	let ws: WebSocket | undefined;
 	let wsPingInterval: number | undefined;
+	let loadingMoreRef = false;
 	let lastLoadedSymbol = "";
 	let wsCurrentAssetSymbol = "";
 	let wsCurrentInterval = "";
 	let lastPriceUpdate = 0;
 
-	const [isLoading, setIsLoading] = createSignal(true);
 	const [isLoadingMore, setIsLoadingMore] = createSignal(false);
 	const [wsConnected, setWsConnected] = createSignal(false);
 	const [error, setError] = createSignal<string | null>(null);
@@ -150,11 +150,9 @@ export default function BTCChart() {
 	})();
 
 	const [activeAsset, setActiveAsset] = createSignal<AssetConfig>(initialAsset);
-
 	const [isMobile, setIsMobile] = createSignal(false);
 
 	// Dropdown States
-
 	const [showAssetMenu, setShowAssetMenu] = createSignal(false);
 	const [assetSearchQuery, setAssetSearchQuery] = createSignal("");
 	const [showIndicatorMenu, setShowIndicatorMenu] = createSignal(false);
@@ -174,7 +172,8 @@ export default function BTCChart() {
 		return ["BTC", "ETH", "SOL"];
 	})();
 
-	const [favoriteAssets, setFavoriteAssets] = createSignal<string[]>(initialFavorites);
+	const [favoriteAssets, setFavoriteAssets] =
+		createSignal<string[]>(initialFavorites);
 
 	const getFavoriteAssets = (): string[] => {
 		const raw = favoriteAssets();
@@ -217,7 +216,6 @@ export default function BTCChart() {
 		}, 300);
 	};
 
-	// const [tooltip, setTooltip] = createSignal<TooltipData | null>(null);
 	const [currentPrice, setCurrentPrice] = createSignal<number>(0);
 	const [chartReady, setChartReady] = createSignal(false);
 
@@ -236,8 +234,10 @@ export default function BTCChart() {
 	const [showIntervalDropdown, setShowIntervalDropdown] = createSignal(false);
 	let intervalDropdownRef: HTMLDivElement | undefined;
 
-	const IntervalDropdown = (props: { children: JSX.Element }) => {
-		onMount(() => {
+	createEffect(
+		() => showIntervalDropdown(),
+		(open) => {
+			if (!open) return;
 			const handler = (e: MouseEvent) => {
 				if (
 					intervalDropdownRef &&
@@ -247,101 +247,112 @@ export default function BTCChart() {
 				}
 			};
 			document.addEventListener("mousedown", handler);
-			onCleanup(() => {
+			return () => {
 				document.removeEventListener("mousedown", handler);
-			});
-		});
-		return props.children;
-	};
+			};
+		},
+	);
 
-	// Persistence: Fetch initial indicators
-	onMount(async () => {
-		setSettingsLoaded(false);
+	// Persistence: Fetch initial indicators & settings
+	onSettled(() => {
+		void (async () => {
+			try {
+				const [settingsRes, favoritesRes] = await Promise.all([
+					fetch("/api/settings"),
+					fetch("/api/favorites").catch(() => null),
+				]);
+				const settingsData = await settingsRes.json();
 
-		try {
-			const [settingsRes, favoritesRes] = await Promise.all([
-				fetch("/api/settings"),
-				fetch("/api/favorites").catch(() => null),
-			]);
-			const settingsData = await settingsRes.json();
-
-			if (settingsData.indicators) {
-				setIndicators(settingsData.indicators);
-			}
-			if (settingsData.activeAsset) {
-				const asset = SUPPORTED_ASSETS.find(
-					(a) => a.symbol === settingsData.activeAsset,
-				);
-				if (asset) setActiveAsset(asset);
-			}
-			if (settingsData.interval) {
-				const validInterval = intervals.find(
-					(i) => i.value === settingsData.interval,
-				);
-				if (validInterval) setInterval(validInterval.value as Interval);
-			}
-			if (
-				settingsData.favoriteIntervals &&
-				Array.isArray(settingsData.favoriteIntervals)
-			) {
-				setFavoriteIntervals(settingsData.favoriteIntervals as Interval[]);
-			}
-
-			if (favoritesRes?.ok) {
-				const favData = await favoritesRes.json();
-				if (Array.isArray(favData.favorites) && favData.favorites.length > 0) {
-					setFavoriteAssets(favData.favorites);
+				if (settingsData.indicators) {
+					setIndicators(settingsData.indicators);
 				}
+				if (settingsData.activeAsset) {
+					const asset = SUPPORTED_ASSETS.find(
+						(a) => a.symbol === settingsData.activeAsset,
+					);
+					if (asset) setActiveAsset(asset);
+				}
+				if (settingsData.interval) {
+					const validInterval = intervals.find(
+						(i) => i.value === settingsData.interval,
+					);
+					if (validInterval) setInterval(validInterval.value as Interval);
+				}
+				if (
+					settingsData.favoriteIntervals &&
+					Array.isArray(settingsData.favoriteIntervals)
+				) {
+					setFavoriteIntervals(settingsData.favoriteIntervals as Interval[]);
+				}
+
+				if (favoritesRes?.ok) {
+					const favData = await favoritesRes.json();
+					if (
+						Array.isArray(favData.favorites) &&
+						favData.favorites.length > 0
+					) {
+						setFavoriteAssets(favData.favorites);
+					}
+				}
+				setSettingsLoaded(true);
+			} catch (e) {
+				console.error("Failed to load settings from DB", e);
+				setSettingsLoaded(true);
 			}
-			setSettingsLoaded(true);
-		} catch (e) {
-			console.error("Failed to load settings from DB", e);
-			setSettingsLoaded(true);
-		}
+		})();
 	});
 
 	// Persistence: Save settings when changed (only after loading is complete)
-	createEffect(() => {
-		if (!settingsLoaded()) return;
-		const currentIndicators = indicators();
-		const currentInterval = interval();
-		const currentAsset = activeAsset();
-
-		fetch("/api/settings", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				indicators: currentIndicators,
-				interval: currentInterval,
-				activeAsset: currentAsset.symbol,
-			}),
-		}).catch((err) => console.error("Failed to save settings", err));
-	});
+	createEffect(
+		() => ({
+			loaded: settingsLoaded(),
+			currentIndicators: indicators(),
+			currentInterval: interval(),
+			currentAssetSymbol: activeAsset().symbol,
+		}),
+		({ loaded, currentIndicators, currentInterval, currentAssetSymbol }) => {
+			if (!loaded) return;
+			fetch("/api/settings", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					indicators: currentIndicators,
+					interval: currentInterval,
+					activeAsset: currentAssetSymbol,
+				}),
+			}).catch((err) => console.error("Failed to save settings", err));
+		},
+	);
 
 	// Persistence: Save favorite intervals when changed
-	createEffect(() => {
-		if (!settingsLoaded()) return;
-		const currentFavorites = favoriteIntervals();
-
-		fetch("/api/settings", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				favoriteIntervals: currentFavorites,
-			}),
-		}).catch((err) => console.error("Failed to save favorite intervals", err));
-	});
+	createEffect(
+		() => ({
+			loaded: settingsLoaded(),
+			currentFavorites: favoriteIntervals(),
+		}),
+		({ loaded, currentFavorites }) => {
+			if (!loaded) return;
+			fetch("/api/settings", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					favoriteIntervals: currentFavorites,
+				}),
+			}).catch((err) => console.error("Failed to save favorite intervals", err));
+		},
+	);
 
 	// Persistence: Save favorite assets when changed
-	createEffect(() => {
-		const symbols = getFavoriteAssets();
-		if (symbols.length === 0) return;
-		saveFavoritesToDb(symbols);
-	});
+	createEffect(
+		() => getFavoriteAssets(),
+		(symbols) => {
+			if (symbols.length === 0) return;
+			saveFavoritesToDb(symbols);
+		},
+	);
 
 	const [btcData, setBtcData] = createSignal<BTCData[]>([]);
 	const [tdMap, setTdMap] = createSignal<Map<number, TDState>>(new Map());
-
 	const [legendData, setLegendData] = createSignal<TooltipData | null>(null);
 
 	const intervals: { label: string; value: Interval }[] = [
@@ -356,8 +367,6 @@ export default function BTCChart() {
 		{ label: "1W", value: "1w" },
 		{ label: "1M", value: "1M" },
 	];
-
-	// Indicator Config (omitted for brevity, same as original)
 
 	const indicatorConfig = [
 		{
@@ -422,12 +431,12 @@ export default function BTCChart() {
 		if (data.length < 2) return data;
 
 		const lastTime = data[data.length - 1].time as number;
-		if (isCandleClosed(lastTime, interval())) return data;
+		if (isCandleClosed(lastTime, untrack(() => interval()))) return data;
 		return data.slice(0, -1);
 	};
 
 	const calculateTDMarkers = (data: BTCData[]) => {
-		if (!indicators().tdSeq || data.length < 5) {
+		if (!untrack(() => indicators()).tdSeq || data.length < 5) {
 			setTdMap(new Map());
 			return [];
 		}
@@ -570,53 +579,43 @@ export default function BTCChart() {
 		assetSymbol: string,
 		toTimestamp?: number,
 	): Promise<BTCData[]> => {
-		try {
-			// Pass currency and symbol to API
-			let url = `/api/history?interval=${activeInterval}&currency=${currency}&symbol=${assetSymbol}`;
-			if (toTimestamp) {
-				url += `&to=${toTimestamp}`;
-			}
-			const response = await fetch(url);
-			if (!response.ok) throw new Error(`Failed to fetch: ${response.status}`);
-			const data = await response.json();
-			if (data.error) throw new Error(data.error);
-
-			// Filter out any potential duplicates and sort by time
-			const seen = new Set<number>();
-			const mappedData: BTCData[] = [];
-
-			for (const item of data) {
-				const ts = Math.floor(item[0]);
-				if (!seen.has(ts)) {
-					seen.add(ts);
-					mappedData.push({
-						time: ts as UTCTimestamp,
-						open: item[1],
-						high: item[2],
-						low: item[3],
-						close: item[4],
-						volume: item[5],
-					});
-				}
-			}
-
-			const sortedData = mappedData.sort(
-				(a: BTCData, b: BTCData) => (a.time as number) - (b.time as number),
-			);
-
-			return sortedData;
-		} catch (err) {
-			console.error("Error fetching history:", err);
-			setError("Failed to load chart data");
-			return [];
+		let url = `/api/history?interval=${activeInterval}&currency=${currency}&symbol=${assetSymbol}`;
+		if (toTimestamp) {
+			url += `&to=${toTimestamp}`;
 		}
+		const response = await fetch(url);
+		if (!response.ok) throw new Error(`Failed to fetch: ${response.status}`);
+		const data = await response.json();
+		if (data.error) throw new Error(data.error);
+
+		const seen = new Set<number>();
+		const mappedData: BTCData[] = [];
+
+		for (const item of data) {
+			const ts = Math.floor(item[0]);
+			if (!seen.has(ts)) {
+				seen.add(ts);
+				mappedData.push({
+					time: ts as UTCTimestamp,
+					open: item[1],
+					high: item[2],
+					low: item[3],
+					close: item[4],
+					volume: item[5],
+				});
+			}
+		}
+
+		return mappedData.sort(
+			(a: BTCData, b: BTCData) => (a.time as number) - (b.time as number),
+		);
 	};
 
 	// --- Fetch More Historical Data (Infinite Scroll) ---
 	let loadMoreTimer: ReturnType<typeof setTimeout> | null = null;
 	const fetchMoreHistoricalData = async () => {
-		if (isLoadingMore() || isLoading()) return;
-		const currentData = btcData();
+		if (loadingMoreRef) return;
+		const currentData = untrack(() => btcData());
 		if (currentData.length === 0) return;
 
 		const earliestCandle = currentData[0];
@@ -624,26 +623,24 @@ export default function BTCChart() {
 
 		setIsLoadingMore(true);
 		try {
+			const currentAsset = untrack(() => activeAsset());
 			const olderData = await fetchHistoricalData(
-				interval(),
+				untrack(() => interval()),
 				"USD",
-				activeAsset().hlSymbol || activeAsset().symbol,
+				currentAsset.hlSymbol || currentAsset.symbol,
 				earliestTimeMs,
 			);
 
 			if (olderData.length === 0) {
-				setIsLoadingMore(false);
 				return;
 			}
 
-			// Filter out any duplicates
 			const existingTimes = new Set(currentData.map((d) => d.time as number));
 			const newData = olderData.filter(
 				(d) => !existingTimes.has(d.time as number),
 			);
 
 			if (newData.length === 0) {
-				setIsLoadingMore(false);
 				return;
 			}
 
@@ -651,7 +648,6 @@ export default function BTCChart() {
 				(a, b) => (a.time as number) - (b.time as number),
 			);
 
-			// Update all series with merged data
 			if (candlestickSeries) {
 				candlestickSeries.setData(mergedData);
 			}
@@ -671,6 +667,7 @@ export default function BTCChart() {
 			syncAllIndicators();
 		} catch (err) {
 			console.error("Error fetching more history:", err);
+			setError("Failed to load chart data");
 		} finally {
 			setIsLoadingMore(false);
 		}
@@ -686,22 +683,22 @@ export default function BTCChart() {
 		const isAggregated = activeInterval === "1w" || activeInterval === "1M";
 		const newInterval = isAggregated ? "1d" : hlIntervalMapping;
 
-		// --- Interval swap: if WS is open and serving the same asset, only swap
-		// the candle subscription — keep the trades channel alive for price continuity.
 		if (
 			ws &&
 			ws.readyState === WebSocket.OPEN &&
 			wsCurrentAssetSymbol === coin
 		) {
 			if (wsCurrentInterval !== newInterval) {
-				// Unsubscribe old candle interval
 				ws.send(
 					JSON.stringify({
 						method: "unsubscribe",
-						subscription: { type: "candle", coin, interval: wsCurrentInterval },
+						subscription: {
+							type: "candle",
+							coin,
+							interval: wsCurrentInterval,
+						},
 					}),
 				);
-				// Subscribe new candle interval
 				ws.send(
 					JSON.stringify({
 						method: "subscribe",
@@ -710,11 +707,9 @@ export default function BTCChart() {
 				);
 				wsCurrentInterval = newInterval;
 			}
-			// Trades channel is untouched — no price jump!
 			return;
 		}
 
-		// Full reconnect (new asset or WS not yet open)
 		if (wsPingInterval !== undefined) {
 			window.clearInterval(wsPingInterval);
 			wsPingInterval = undefined;
@@ -726,21 +721,18 @@ export default function BTCChart() {
 
 		ws.onopen = () => {
 			setWsConnected(true);
-			// Subscribe to candle updates for the current interval
 			ws?.send(
 				JSON.stringify({
 					method: "subscribe",
 					subscription: { type: "candle", coin, interval: newInterval },
 				}),
 			);
-			// Subscribe to trades for real-time last-price updates
 			ws?.send(
 				JSON.stringify({
 					method: "subscribe",
 					subscription: { type: "trades", coin },
 				}),
 			);
-			// HL requires a ping every 30s to keep the connection alive
 			wsPingInterval = window.setInterval(() => {
 				if (ws?.readyState === WebSocket.OPEN)
 					ws.send(JSON.stringify({ method: "ping" }));
@@ -760,7 +752,6 @@ export default function BTCChart() {
 			try {
 				const msg = JSON.parse(event.data);
 
-				// Ignore pong / subscription ack
 				if (
 					!msg ||
 					msg.channel === "subscriptionResponse" ||
@@ -768,7 +759,6 @@ export default function BTCChart() {
 				)
 					return;
 
-				// 1. Real-time trades → extract last price for top-left display (throttled)
 				if (
 					msg.channel === "trades" &&
 					Array.isArray(msg.data) &&
@@ -785,11 +775,7 @@ export default function BTCChart() {
 					return;
 				}
 
-				// 2. Candle updates → push to chart
 				if (msg.channel === "candle" && msg.data && candlestickSeries) {
-					// HL sends a single candle object (not an array) for live updates.
-					// On subscription it sends an isSnapshot:true array — ignore that,
-					// our REST history is authoritative.
 					const candles = Array.isArray(msg.data) ? msg.data : [msg.data];
 					if (candles[0]?.isSnapshot) return;
 
@@ -800,13 +786,10 @@ export default function BTCChart() {
 							: 0;
 
 					for (const candle of candles) {
-						// Verify the candle is for our current subscription
 						if (candle.s !== coin) continue;
 
-						// HL candle: { t: openTimeMs, T: closeTimeMs, s, i, o, c, h, l, v, n }
 						let ts = Math.floor(candle.t / 1000) as UTCTimestamp;
 
-						// Aggregation logic for 1w/1M
 						if (activeInterval === "1w") {
 							const date = new Date(candle.t);
 							const day = date.getUTCDay();
@@ -833,14 +816,12 @@ export default function BTCChart() {
 							volume: parseFloat(candle.v),
 						};
 
-						// Track sub-interval volume deltas to prevent double-counting on aggregated candles
 						const subTs = Math.floor(candle.t / 1000);
 						const prevSubVol = lastSubVols.get(subTs) || 0;
 						const currentSubVol = newData.volume || 0;
 						const subDelta = currentSubVol - prevSubVol;
 						lastSubVols.set(subTs, currentSubVol);
 
-						// For aggregated candles, we must merge with the existing candle if the timestamp matches
 						const isAggregated =
 							activeInterval === "1w" || activeInterval === "1M";
 						if (
@@ -851,16 +832,13 @@ export default function BTCChart() {
 							const lastCandle = currentHistory[currentHistory.length - 1];
 							newData = {
 								time: ts,
-								open: lastCandle.open, // Keep original open
+								open: lastCandle.open,
 								high: Math.max(lastCandle.high, newData.high),
 								low: Math.min(lastCandle.low, newData.low),
 								close: newData.close,
 								volume:
 									(lastCandle.volume || 0) + (prevSubVol === 0 ? 0 : subDelta),
 							};
-							// Note: If prevSubVol is 0, it's the first time we see this sub-interval (day)
-							// in this session. We don't add the whole volume because the week's history
-							// likely already included it. We only add subsequent deltas.
 						}
 
 						candlestickSeries.update(newData);
@@ -896,28 +874,9 @@ export default function BTCChart() {
 		};
 	};
 
-	// --- Update Realtime Indicators (Optimized) ---
 	const updateIndicatorRealtime = (allData: BTCData[]) => {
-		const _currentInd = indicators();
 		const lastCandle = allData[allData.length - 1];
 		if (!lastCandle) return;
-
-		const slice = allData.slice(-1000);
-		const closes = slice.map((d) => d.close);
-
-		const _updateSeries = (
-			series: ISeriesApi<"Line"> | undefined,
-			calcFn: (data: number[], p: number) => number[],
-			period: number,
-		) => {
-			if (series && closes.length >= period) {
-				const vals = calcFn(closes, period);
-				const val = vals[vals.length - 1];
-				if (!Number.isNaN(val)) {
-					series.update({ time: lastCandle.time, value: val });
-				}
-			}
-		};
 
 		refreshAllMarkers(allData);
 		updateLegendToLatest(allData);
@@ -926,7 +885,6 @@ export default function BTCChart() {
 	const updateLegendToLatest = (data: BTCData[]) => {
 		if (data.length === 0) return;
 		const lastCandle = data[data.length - 1];
-		const _currentInd = indicators();
 
 		const dateStr = new Date(Number(lastCandle.time) * 1000).toLocaleString(
 			"en-US",
@@ -947,10 +905,6 @@ export default function BTCChart() {
 					})
 				: "—";
 
-		// Calculate values for latest candle
-		const _closes = data.map((d) => d.close);
-		const _highs = data.map((d) => d.high);
-
 		const change = lastCandle.close - lastCandle.open;
 		const changePct = (change / lastCandle.open) * 100;
 
@@ -968,8 +922,7 @@ export default function BTCChart() {
 				lastCandle.close >= lastCandle.open
 					? "text-emerald-500"
 					: "text-rose-500",
-			tdLabel: tdMap().get(lastCandle.time as number)?.label,
-			// Raw open value used by JSX to compute live change vs currentPrice()
+			tdLabel: untrack(() => tdMap()).get(lastCandle.time as number)?.label,
 			openRaw: lastCandle.open,
 			closeRaw: lastCandle.close,
 			x: 0,
@@ -980,118 +933,124 @@ export default function BTCChart() {
 
 	const syncAllIndicators = () => {
 		const currentData = untrack(() => btcData());
-		const currentInd = indicators();
+		const currentInd = untrack(() => indicators());
 
 		if (!chart || !candlestickSeries) return;
 
-		// Sync Visibility
 		volumeSeries?.applyOptions({ visible: !!currentInd.volume });
-
-		const _totalHeight = chartContainer?.clientHeight || 450;
 
 		chart.priceScale("right").applyOptions({
 			scaleMargins: { top: 0.1, bottom: 0.1 },
 		});
 
-		untrack(() => refreshAllMarkers(currentData));
-
-		if (!currentData.length) return;
-		const _closes = currentData.map((d) => d.close);
+		refreshAllMarkers(currentData);
 	};
 
-	// --- History Query ---
-	const historyQuery = createQuery(() => ({
-		queryKey: ["history", interval(), activeAsset().symbol],
-		queryFn: async () => {
-			return await fetchHistoricalData(
-				interval(),
-				"USD",
-				activeAsset().hlSymbol || activeAsset().symbol,
-			);
-		},
-		staleTime: 60 * 1000 * 5, // Cache for 5 minutes for instant interval switching
-	}));
-
-	createEffect(() => {
-		if (candlestickSeries) {
-			candlestickSeries.applyOptions({
-				priceFormat: {
-					type: "custom",
-					formatter: (price: number) => formatCryptoPrice(price, "USD"),
-				},
-			});
+	// --- History Memo with 5-minute TTL Cache (replaces @tanstack/solid-query) ---
+	const historyMemo = createMemo(() => {
+		const iv = interval();
+		const asset = activeAsset();
+		const hlSym = asset.hlSymbol || asset.symbol;
+		const cacheKey = `${iv}:${asset.symbol}`;
+		const cached = historyCache.get(cacheKey);
+		if (cached && Date.now() - cached.timestamp < HISTORY_CACHE_TTL_MS) {
+			return cached.data;
 		}
-	});
-
-	createEffect(() => {
-		const historyData = historyQuery.data;
-		const isFetching = historyQuery.isFetching;
-		const fetchError = historyQuery.error;
-		const ready = chartReady();
-
-		untrack(() => {
-			if (!historyData) {
-				if (isFetching) {
-					setIsLoading(true);
-				}
-				return;
-			}
-
-			if (!ready || !candlestickSeries) return;
-
-			setIsLoading(false);
-			setError(
-				fetchError ? "A serious error occurred while loading data" : null,
-			);
-
-			const history = [...historyData]; // clone to avoid mutating solid-query cache
-
-			if (history.length > 0) {
-				const cp = currentPrice();
-				const targetSymbol = activeAsset().symbol;
-
-				if (cp === 0 || lastLoadedSymbol !== targetSymbol) {
-					setCurrentPrice(history[history.length - 1].close);
-					lastLoadedSymbol = targetSymbol;
-				}
-
-				// Clear current indicators that are reactive to chart series
-				try {
-					markersPrimitive?.setMarkers([]);
-					setTdMap(new Map());
-				} catch {
-					/* ignore */
-				}
-
-				candlestickSeries.setData(history);
-				if (volumeSeries) {
-					const volumeData = history.map((d) => ({
-						time: d.time,
-						value: d.volume || 0,
-						color:
-							d.close >= d.open
-								? "rgba(0, 243, 171, 0.5)"
-								: "rgba(241, 45, 89, 0.5)",
-					}));
-					volumeSeries.setData(volumeData);
-				}
-				setBtcData(history);
-
-				chart?.timeScale().fitContent();
-				// Use requestAnimationFrame to ensure chart has processed the main data before indicators
-				requestAnimationFrame(() => {
-					syncAllIndicators();
-					updateLegendToLatest(history);
-				});
-
-				connectWebSocket(interval(), activeAsset());
-				// Reset sub-volume tracking when changing interval/asset
-				lastSubVols.clear();
-			}
+		return fetchHistoricalData(iv, "USD", hlSym).then((data) => {
+			historyCache.set(cacheKey, { data, timestamp: Date.now() });
+			return data;
 		});
 	});
 
-	onMount(() => {
+	createEffect(
+		() => chartReady(),
+		(ready) => {
+			if (ready && candlestickSeries) {
+				candlestickSeries.applyOptions({
+					priceFormat: {
+						type: "custom",
+						formatter: (price: number) => formatCryptoPrice(price, "USD"),
+					},
+				});
+			}
+		},
+	);
+
+	// Bridge component mounted under <Loading> so the Canvas container never unmounts
+	const HistoryBridge = () => {
+		createEffect(
+			() => {
+				const ready = chartReady();
+				const iv = interval();
+				const asset = activeAsset();
+				const history = historyMemo();
+				return { ready, iv, asset, history };
+			},
+			{
+				effect: ({ ready, iv, asset, history }) => {
+					if (!ready || !candlestickSeries) return;
+
+					setError(null);
+					const cloned = [...history];
+
+					if (cloned.length > 0) {
+						const cp = untrack(() => currentPrice());
+						const targetSymbol = asset.symbol;
+
+						if (cp === 0 || lastLoadedSymbol !== targetSymbol) {
+							setCurrentPrice(cloned[cloned.length - 1].close);
+							lastLoadedSymbol = targetSymbol;
+						}
+
+						try {
+							markersPrimitive?.setMarkers([]);
+							setTdMap(new Map());
+						} catch {
+							/* ignore */
+						}
+
+						candlestickSeries.setData(cloned);
+						if (volumeSeries) {
+							const volumeData = cloned.map((d) => ({
+								time: d.time,
+								value: d.volume || 0,
+								color:
+									d.close >= d.open
+										? "rgba(0, 243, 171, 0.5)"
+										: "rgba(241, 45, 89, 0.5)",
+							}));
+							volumeSeries.setData(volumeData);
+						}
+						setBtcData(cloned);
+
+						chart?.timeScale().fitContent();
+						requestAnimationFrame(() => {
+							syncAllIndicators();
+							updateLegendToLatest(cloned);
+						});
+
+						connectWebSocket(iv, asset);
+						lastSubVols.clear();
+					}
+				},
+				error: (err) => {
+					console.error("Error loading history:", err);
+					setError("A serious error occurred while loading data");
+				},
+			},
+		);
+
+		return (
+			<Show when={isPending(() => historyMemo())}>
+				<div class="absolute top-3 right-3 z-30 flex items-center gap-2 rounded-md bg-[#0b0e14]/85 border border-white/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-indigo-400 backdrop-blur-sm">
+					<span class="w-2.5 h-2.5 border border-white/10 border-t-indigo-400 rounded-full animate-spin" />
+					<span>Updating</span>
+				</div>
+			</Show>
+		);
+	};
+
+	onSettled(() => {
 		if (!chartContainer) return;
 
 		const handler = (e: ErrorEvent) => {
@@ -1182,13 +1141,6 @@ export default function BTCChart() {
 				lastValueVisible: true,
 			});
 
-		const _oscillatorOptions = {
-			crosshairMarkerVisible: false,
-			lineWidth: 1 as const,
-			priceLineVisible: false,
-			lastValueVisible: true,
-		};
-
 		let lastTooltipTime: number | null = null;
 		let cachedTooltipData: Omit<TooltipData, "x" | "y" | "snapY"> | null = null;
 		let crosshairRafId: number | null = null;
@@ -1247,7 +1199,7 @@ export default function BTCChart() {
 
 			const formatTooltipPrice = (val: number | undefined) => {
 				if (val === undefined || val === null || Number.isNaN(val)) return "—";
-				return formatCryptoPrice(val, "USD"); // Includes symbol
+				return formatCryptoPrice(val, "USD");
 			};
 
 			const volumeVal = volumeSeries
@@ -1259,7 +1211,7 @@ export default function BTCChart() {
 
 			const snapY = candlestickSeries.priceToCoordinate(candle.close);
 
-			const tdStatus = tdMap().get(Number(param.time));
+			const tdStatus = untrack(() => tdMap()).get(Number(param.time));
 			let tdColor = "";
 			if (tdStatus) {
 				if (tdStatus.type === "buy")
@@ -1285,7 +1237,7 @@ export default function BTCChart() {
 				changeColor:
 					candle.close >= candle.open ? "text-emerald-600" : "text-rose-500",
 				tdLabel: tdStatus?.label,
-				tdColor: tdColor,
+				tdColor,
 				tdDescription: tdStatus?.description,
 			};
 
@@ -1299,17 +1251,20 @@ export default function BTCChart() {
 
 		// --- Subscribe to visible range for infinite scroll ---
 		chart.timeScale().subscribeVisibleLogicalRangeChange((logicalRange) => {
-			if (!logicalRange || isLoadingMore() || isLoading()) return;
-			// Preload when within 200 bars of the start — triggers well before reaching the edge
+			if (
+				!logicalRange ||
+				loadingMoreRef ||
+				untrack(() => btcData()).length === 0
+			) {
+				return;
+			}
 			if (logicalRange.from <= 200) {
 				if (loadMoreTimer) clearTimeout(loadMoreTimer);
 				loadMoreTimer = setTimeout(() => {
-					fetchMoreHistoricalData();
+					void fetchMoreHistoricalData();
 				}, 100);
 			}
 		});
-
-		// Data fetches are gracefully handled by createQuery on interval changes
 
 		const handleResize = () => {
 			if (chart && chartContainer) {
@@ -1341,17 +1296,15 @@ export default function BTCChart() {
 		}
 		window.addEventListener("resize", handleResize);
 
-		const _handleMouseMove = (_e: MouseEvent) => {
-			syncAllIndicators();
-		};
+		setChartReady(true);
 
-		onCleanup(() => {
-			_chartDisposed = true;
+		return () => {
 			if (ws) ws.close();
 			window.removeEventListener("resize", handleResize);
 			window.removeEventListener("error", handler);
 			if (resizeObserver) resizeObserver.disconnect();
 			if (loadMoreTimer) clearTimeout(loadMoreTimer);
+			if (crosshairRafId !== null) cancelAnimationFrame(crosshairRafId);
 			if (wsPingInterval !== undefined) window.clearInterval(wsPingInterval);
 			if (favoriteSaveTimer) window.clearTimeout(favoriteSaveTimer);
 			if (chart) {
@@ -1366,18 +1319,24 @@ export default function BTCChart() {
 				chart = undefined;
 				candlestickSeries = undefined;
 			}
-		});
-
-		setChartReady(true);
+		};
 	});
+
+	// Track isLoadingMore for use in external lightweight-charts callbacks
+	createEffect(
+		() => isLoadingMore(),
+		(loading) => {
+			loadingMoreRef = loading;
+		},
+	);
 
 	// --- Layout & Indicator Effect (Optimized) ---
-	createEffect(() => {
-		// Track indicators changes only
-		indicators();
-		// Sync without tracking data updates
-		syncAllIndicators();
-	});
+	createEffect(
+		() => indicators(),
+		() => {
+			syncAllIndicators();
+		},
+	);
 
 	return (
 		<div class="directive-card overflow-hidden">
@@ -1411,7 +1370,7 @@ export default function BTCChart() {
 												setAssetSearchQuery("");
 											}
 										}}
-										tabIndex={-1}
+										tabindex={-1}
 										role="button"
 									/>
 									<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
@@ -1446,7 +1405,12 @@ export default function BTCChart() {
 												{(asset) => (
 													<button
 														type="button"
-														class={`w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2 ${activeAsset().symbol === asset.symbol ? "border-indigo-500 bg-white/5 text-white" : "border-transparent text-slate-400"}`}
+														class={[
+															"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
+															activeAsset().symbol === asset.symbol
+																? "border-indigo-500 bg-white/5 text-white"
+																: "border-transparent text-slate-400",
+														]}
 														onClick={() => {
 															setActiveAsset(asset);
 															setShowAssetMenu(false);
@@ -1472,7 +1436,7 @@ export default function BTCChart() {
 															}}
 															class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
 															role="button"
-															tabIndex={0}
+															tabindex={0}
 														>
 															<svg
 																class="w-3.5 h-3.5 text-amber-400"
@@ -1503,18 +1467,18 @@ export default function BTCChart() {
 
 					{/* Row 2: Favorite intervals + dropdown with all intervals */}
 					<div class="flex items-center gap-1.5 px-4 pb-2 overflow-x-auto no-scrollbar">
-						{/* Show favorite intervals directly (no star - favorites managed in dropdown) */}
 						<For each={favoriteIntervals()}>
 							{(fav) => {
 								const opt = intervals.find((i) => i.value === fav);
 								return opt ? (
 									<button
 										type="button"
-										class={`px-3 py-1.5 text-[12px] font-bold rounded-md shrink-0 transition-all ${
+										class={[
+											"px-3 py-1.5 text-[12px] font-bold rounded-md shrink-0 transition-all",
 											interval() === opt.value
 												? "bg-indigo-600 text-white"
-												: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200"
-										}`}
+												: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
+										]}
 										onClick={() => setInterval(opt.value)}
 									>
 										{opt.label.toUpperCase()}
@@ -1559,29 +1523,40 @@ export default function BTCChart() {
 								</svg>
 							</button>
 							<Show when={showIntervalDropdown()}>
-								<IntervalDropdown>
-									<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
-										<For each={intervals}>
-											{(opt) => (
-												<div
-													class="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
-													onClick={() => {
+								<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
+									<For each={intervals}>
+										{(opt) => (
+											<div
+												class="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
+												onClick={() => {
+													setInterval(opt.value);
+													setShowIntervalDropdown(false);
+												}}
+												onKeyDown={(e) => {
+													if (e.key === "Enter" || e.key === " ") {
 														setInterval(opt.value);
 														setShowIntervalDropdown(false);
+													}
+												}}
+												role="option"
+												tabindex={0}
+											>
+												<button
+													type="button"
+													class="p-0.5"
+													onClick={(e) => {
+														e.stopPropagation();
+														const current = favoriteIntervals();
+														if (current.includes(opt.value)) {
+															setFavoriteIntervals(
+																current.filter((i) => i !== opt.value),
+															);
+														} else {
+															setFavoriteIntervals([...current, opt.value]);
+														}
 													}}
 													onKeyDown={(e) => {
 														if (e.key === "Enter" || e.key === " ") {
-															setInterval(opt.value);
-															setShowIntervalDropdown(false);
-														}
-													}}
-													role="option"
-													tabIndex={0}
-												>
-													<button
-														type="button"
-														class="p-0.5"
-														onClick={(e) => {
 															e.stopPropagation();
 															const current = favoriteIntervals();
 															if (current.includes(opt.value)) {
@@ -1591,50 +1566,42 @@ export default function BTCChart() {
 															} else {
 																setFavoriteIntervals([...current, opt.value]);
 															}
-														}}
-														onKeyDown={(e) => {
-															if (e.key === "Enter" || e.key === " ") {
-																e.stopPropagation();
-																const current = favoriteIntervals();
-																if (current.includes(opt.value)) {
-																	setFavoriteIntervals(
-																		current.filter((i) => i !== opt.value),
-																	);
-																} else {
-																	setFavoriteIntervals([...current, opt.value]);
-																}
-															}
-														}}
-														aria-label={
-															favoriteIntervals().includes(opt.value)
-																? "Remove from favorites"
-																: "Add to favorites"
 														}
+													}}
+													aria-label={
+														favoriteIntervals().includes(opt.value)
+															? "Remove from favorites"
+															: "Add to favorites"
+													}
+												>
+													<svg
+														class={[
+															"w-3 h-3",
+															favoriteIntervals().includes(opt.value)
+																? "text-yellow-400"
+																: "text-slate-600",
+														]}
+														fill="currentColor"
+														viewBox="0 0 20 20"
 													>
-														<svg
-															class={`w-3 h-3 ${favoriteIntervals().includes(opt.value) ? "text-yellow-400" : "text-slate-600"}`}
-															fill="currentColor"
-															viewBox="0 0 20 20"
-														>
-															<title>
-																{favoriteIntervals().includes(opt.value)
-																	? "Remove from favorites"
-																	: "Add to favorites"}
-															</title>
-															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
-														</svg>
-													</button>
-													<span>{opt.label.toUpperCase()}</span>
-												</div>
-											)}
-										</For>
-									</div>
-								</IntervalDropdown>
+														<title>
+															{favoriteIntervals().includes(opt.value)
+																? "Remove from favorites"
+																: "Add to favorites"}
+														</title>
+														<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
+													</svg>
+												</button>
+												<span>{opt.label.toUpperCase()}</span>
+											</div>
+										)}
+									</For>
+								</div>
 							</Show>
 						</div>
 					</div>
 
-					{/* Row 3: SELECT INDICATORS button (Bitget-style) */}
+					{/* Row 3: SELECT INDICATORS button */}
 					<div class="px-4 pb-2">
 						<div class="relative">
 							<button
@@ -1667,7 +1634,7 @@ export default function BTCChart() {
 										if (e.key === "Enter" || e.key === " ")
 											setShowIndicatorMenu(false);
 									}}
-									tabIndex={-1}
+									tabindex={-1}
 									role="button"
 								/>
 								<div class="absolute left-0 right-0 top-full mt-1 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[50vh] overflow-y-auto no-scrollbar rounded-md">
@@ -1681,10 +1648,21 @@ export default function BTCChart() {
 														[ind.key]: !prev[ind.key],
 													}))
 												}
-												class={`w-full text-left px-4 py-2.5 text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-3 hover:bg-white/5 ${indicators()[ind.key] ? ind.textColor : "text-slate-500"}`}
+												class={[
+													"w-full text-left px-4 py-2.5 text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-3 hover:bg-white/5",
+													indicators()[ind.key]
+														? ind.textColor
+														: "text-slate-500",
+												]}
 											>
 												<div
-													class={`w-2.5 h-2.5 rounded-sm shrink-0 ${ind.color} ${indicators()[ind.key] ? "opacity-100" : "opacity-20"}`}
+													class={[
+														"w-2.5 h-2.5 rounded-sm shrink-0",
+														ind.color,
+														indicators()[ind.key]
+															? "opacity-100"
+															: "opacity-20",
+													]}
 												/>
 												<span class="grow">{ind.label}</span>
 												<Show when={indicators()[ind.key]}>
@@ -1713,7 +1691,7 @@ export default function BTCChart() {
 				</div>
 			</Show>
 
-			{/* ===== DESKTOP LAYOUT (unchanged) ===== */}
+			{/* ===== DESKTOP LAYOUT ===== */}
 			<Show when={!isMobile()}>
 				<div class="relative z-50 flex flex-wrap items-center justify-between p-1 bg-[#151921] border-b border-white/5">
 					<div class="flex items-center gap-px">
@@ -1739,7 +1717,7 @@ export default function BTCChart() {
 											setAssetSearchQuery("");
 										}
 									}}
-									tabIndex={-1}
+									tabindex={-1}
 									role="button"
 								/>
 								<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
@@ -1788,7 +1766,12 @@ export default function BTCChart() {
 												{(asset) => (
 													<button
 														type="button"
-														class={`w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2 ${activeAsset().symbol === asset.symbol ? "border-indigo-500 bg-white/5 text-white" : "border-transparent text-slate-400"}`}
+														class={[
+															"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
+															activeAsset().symbol === asset.symbol
+																? "border-indigo-500 bg-white/5 text-white"
+																: "border-transparent text-slate-400",
+														]}
 														onClick={() => {
 															setActiveAsset(asset);
 															setShowAssetMenu(false);
@@ -1814,7 +1797,7 @@ export default function BTCChart() {
 															}}
 															class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
 															role="button"
-															tabIndex={0}
+															tabindex={0}
 														>
 															<svg
 																class="w-3.5 h-3.5 text-amber-400"
@@ -1860,7 +1843,12 @@ export default function BTCChart() {
 											{(asset) => (
 												<button
 													type="button"
-													class={`w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2 ${activeAsset().symbol === asset.symbol ? "border-indigo-500 bg-white/5 text-white" : "border-transparent text-slate-400"}`}
+													class={[
+														"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
+														activeAsset().symbol === asset.symbol
+															? "border-indigo-500 bg-white/5 text-white"
+															: "border-transparent text-slate-400",
+													]}
 													onClick={() => {
 														setActiveAsset(asset);
 														setShowAssetMenu(false);
@@ -1890,10 +1878,15 @@ export default function BTCChart() {
 															}}
 															class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
 															role="button"
-															tabIndex={0}
+															tabindex={0}
 														>
 															<svg
-																class={`w-3.5 h-3.5 ${getFavoriteAssets().includes(asset.symbol) ? "text-amber-400" : "text-slate-600 hover:text-slate-400"}`}
+																class={[
+																	"w-3.5 h-3.5",
+																	getFavoriteAssets().includes(asset.symbol)
+																		? "text-amber-400"
+																		: "text-slate-600 hover:text-slate-400",
+																]}
 																fill="currentColor"
 																viewBox="0 0 20 20"
 															>
@@ -1919,18 +1912,18 @@ export default function BTCChart() {
 
 						{/* Time Intervals - favorites shown directly + dropdown */}
 						<div class="flex items-center gap-1 mr-4">
-							{/* Favorite intervals shown directly (no star - favorites managed in dropdown) */}
 							<For each={favoriteIntervals()}>
 								{(fav) => {
 									const opt = intervals.find((i) => i.value === fav);
 									return opt ? (
 										<button
 											type="button"
-											class={`px-2 py-1 text-[11px] font-bold rounded-md transition-all ${
+											class={[
+												"px-2 py-1 text-[11px] font-bold rounded-md transition-all",
 												interval() === opt.value
 													? "bg-indigo-600 text-white"
-													: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200"
-											}`}
+													: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
+											]}
 											onClick={() => setInterval(opt.value)}
 										>
 											{opt.label.toUpperCase()}
@@ -1963,29 +1956,40 @@ export default function BTCChart() {
 									</svg>
 								</button>
 								<Show when={showIntervalDropdown()}>
-									<IntervalDropdown>
-										<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
-											<For each={intervals}>
-												{(opt) => (
-													<div
-														class="w-full flex items-center gap-2 px-3 py-2 text-[11px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
-														onClick={() => {
+									<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
+										<For each={intervals}>
+											{(opt) => (
+												<div
+													class="w-full flex items-center gap-2 px-3 py-2 text-[11px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
+													onClick={() => {
+														setInterval(opt.value);
+														setShowIntervalDropdown(false);
+													}}
+													onKeyDown={(e) => {
+														if (e.key === "Enter" || e.key === " ") {
 															setInterval(opt.value);
 															setShowIntervalDropdown(false);
+														}
+													}}
+													role="option"
+													tabindex={0}
+												>
+													<button
+														type="button"
+														class="p-0.5"
+														onClick={(e) => {
+															e.stopPropagation();
+															const current = favoriteIntervals();
+															if (current.includes(opt.value)) {
+																setFavoriteIntervals(
+																	current.filter((i) => i !== opt.value),
+																);
+															} else {
+																setFavoriteIntervals([...current, opt.value]);
+															}
 														}}
 														onKeyDown={(e) => {
 															if (e.key === "Enter" || e.key === " ") {
-																setInterval(opt.value);
-																setShowIntervalDropdown(false);
-															}
-														}}
-														role="option"
-														tabIndex={0}
-													>
-														<button
-															type="button"
-															class="p-0.5"
-															onClick={(e) => {
 																e.stopPropagation();
 																const current = favoriteIntervals();
 																if (current.includes(opt.value)) {
@@ -1993,50 +1997,42 @@ export default function BTCChart() {
 																		current.filter((i) => i !== opt.value),
 																	);
 																} else {
-																	setFavoriteIntervals([...current, opt.value]);
+																	setFavoriteIntervals([
+																		...current,
+																		opt.value,
+																	]);
 																}
-															}}
-															onKeyDown={(e) => {
-																if (e.key === "Enter" || e.key === " ") {
-																	e.stopPropagation();
-																	const current = favoriteIntervals();
-																	if (current.includes(opt.value)) {
-																		setFavoriteIntervals(
-																			current.filter((i) => i !== opt.value),
-																		);
-																	} else {
-																		setFavoriteIntervals([
-																			...current,
-																			opt.value,
-																		]);
-																	}
-																}
-															}}
-															aria-label={
-																favoriteIntervals().includes(opt.value)
-																	? "Remove from favorites"
-																	: "Add to favorites"
 															}
+														}}
+														aria-label={
+															favoriteIntervals().includes(opt.value)
+																? "Remove from favorites"
+																: "Add to favorites"
+														}
+													>
+														<svg
+															class={[
+																"w-3 h-3",
+																favoriteIntervals().includes(opt.value)
+																	? "text-yellow-400"
+																	: "text-slate-600",
+															]}
+															fill="currentColor"
+															viewBox="0 0 20 20"
 														>
-															<svg
-																class={`w-3 h-3 ${favoriteIntervals().includes(opt.value) ? "text-yellow-400" : "text-slate-600"}`}
-																fill="currentColor"
-																viewBox="0 0 20 20"
-															>
-																<title>
-																	{favoriteIntervals().includes(opt.value)
-																		? "Remove from favorites"
-																		: "Add to favorites"}
-																</title>
-																<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
-															</svg>
-														</button>
-														<span>{opt.label.toUpperCase()}</span>
-													</div>
-												)}
-											</For>
-										</div>
-									</IntervalDropdown>
+															<title>
+																{favoriteIntervals().includes(opt.value)
+																	? "Remove from favorites"
+																	: "Add to favorites"}
+															</title>
+															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
+														</svg>
+													</button>
+													<span>{opt.label.toUpperCase()}</span>
+												</div>
+											)}
+										</For>
+									</div>
 								</Show>
 							</div>
 						</div>
@@ -2070,7 +2066,7 @@ export default function BTCChart() {
 										if (e.key === "Enter" || e.key === " ")
 											setShowIndicatorMenu(false);
 									}}
-									tabIndex={-1}
+									tabindex={-1}
 									role="button"
 								/>
 								<div class="absolute left-0 top-full mt-1 w-56 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[70vh] overflow-y-auto no-scrollbar">
@@ -2084,10 +2080,21 @@ export default function BTCChart() {
 														[ind.key]: !prev[ind.key],
 													}))
 												}
-												class={`w-full text-left px-3 py-2 text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-3 hover:bg-white/5 ${indicators()[ind.key] ? ind.textColor : "text-slate-500"}`}
+												class={[
+													"w-full text-left px-3 py-2 text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-3 hover:bg-white/5",
+													indicators()[ind.key]
+														? ind.textColor
+														: "text-slate-500",
+												]}
 											>
 												<div
-													class={`w-2 h-2 shrink-0 ${ind.color} ${indicators()[ind.key] ? "opacity-100" : "opacity-20"}`}
+													class={[
+														"w-2 h-2 shrink-0",
+														ind.color,
+														indicators()[ind.key]
+															? "opacity-100"
+															: "opacity-20",
+													]}
 												/>
 												<span class="grow">{ind.label}</span>
 												<Show when={indicators()[ind.key]}>
@@ -2110,17 +2117,43 @@ export default function BTCChart() {
 					</div>
 				</div>
 			</Show>
+
 			<div class="relative w-full h-[calc(100vh-10rem)] group cursor-crosshair touch-action-none bg-[#0b0e14]">
-				<Show when={isLoading()}>
-					<div class="absolute inset-0 z-20 flex items-center justify-center bg-[#0b0e14]/80 backdrop-blur-sm">
-						<div class="flex flex-col items-center gap-4">
-							<div class="w-10 h-10 border-2 border-white/5 border-t-indigo-500 animate-spin"></div>
-							<span class="text-[9px] font-bold text-indigo-500 uppercase tracking-[0.4em] animate-pulse">
-								Reconstructing Market State
-							</span>
+				{/* Chart Canvas container stays mounted across interval/asset switches */}
+				<div ref={chartContainer} class="w-full h-full opacity-90" />
+
+				{/* Async history boundary: handles initial load overlay & in-flight indicator */}
+				<Errored
+					fallback={(err, reset) => (
+						<div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0b0e14]/90">
+							<div class="badge-directive text-rose-500 border-rose-500/50 px-4 py-3 bg-rose-500/5">
+								Critical Failure: {String(err())}
+							</div>
+							<button
+								type="button"
+								onClick={reset}
+								class="px-3 py-1.5 text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white rounded-md"
+							>
+								Retry
+							</button>
 						</div>
-					</div>
-				</Show>
+					)}
+				>
+					<Loading
+						fallback={
+							<div class="absolute inset-0 z-20 flex items-center justify-center bg-[#0b0e14]/80 backdrop-blur-sm">
+								<div class="flex flex-col items-center gap-4">
+									<div class="w-10 h-10 border-2 border-white/5 border-t-indigo-500 animate-spin" />
+									<span class="text-[9px] font-bold text-indigo-500 uppercase tracking-[0.4em] animate-pulse">
+										Reconstructing Market State
+									</span>
+								</div>
+							</div>
+						}
+					>
+						<HistoryBridge />
+					</Loading>
+				</Errored>
 
 				<Show when={error()}>
 					<div class="absolute inset-0 z-20 flex items-center justify-center bg-[#0b0e14]/90">
@@ -2130,27 +2163,21 @@ export default function BTCChart() {
 					</div>
 				</Show>
 
-				<div ref={chartContainer} class="w-full h-full opacity-90" />
-
 				{/* Bitget-style Legend Overlay */}
 				<div class="absolute top-1 left-2 z-30 pointer-events-none flex flex-col gap-0.5 select-none transition-all duration-200 overflow-hidden max-w-[calc(100%-20px)]">
 					<Show when={legendData()}>
 						{(t) => (
 							<>
-								{/* Asset Info & OHLC */}
 								<Show when={isMobile()}>
-									{/* Mobile: Bitget-style stacked layout */}
 									<div class="text-[10px] font-bold leading-relaxed">
 										<div class="text-slate-300">
 											{activeAsset().symbol}/USDC perpetual last price ·
 											Hyperliquid · {interval().toUpperCase()}
 										</div>
-										{/* C: show the candle's close price when hovering, otherwise use last candle */}
 										{(() => {
-											const hasHoverData =
-												legendData()?.closeRaw !== undefined &&
-												legendData()?.closeRaw !== 0;
 											const data = legendData();
+											const hasHoverData =
+												data?.closeRaw !== undefined && data?.closeRaw !== 0;
 											const closePrice = hasHoverData
 												? (data?.closeRaw ?? 0)
 												: (data?.closeRaw ?? data?.openRaw ?? 0);
@@ -2177,19 +2204,15 @@ export default function BTCChart() {
 									</div>
 								</Show>
 								<Show when={!isMobile()}>
-									{/* Desktop: compact horizontal layout */}
 									<div class="bg-black/20 p-1.5 py-1 rounded w-fit flex flex-wrap items-center gap-x-2 text-[11px] leading-tight font-bold whitespace-nowrap">
 										<span class="text-slate-200">
 											{activeAsset().symbol}/USDC · {interval().toUpperCase()} ·
 											Hyperliquid
 										</span>
-										{/* O/H/L: per-candle values (legitimately differ across intervals). */}
-										{/* C: show the candle's close price when hovering, otherwise use last candle */}
 										{(() => {
-											const hasHoverData =
-												legendData()?.closeRaw !== undefined &&
-												legendData()?.closeRaw !== 0;
 											const data = legendData();
+											const hasHoverData =
+												data?.closeRaw !== undefined && data?.closeRaw !== 0;
 											const closePrice = hasHoverData
 												? (data?.closeRaw ?? 0)
 												: (data?.closeRaw ?? data?.openRaw ?? 0);
@@ -2215,7 +2238,7 @@ export default function BTCChart() {
 													<span class={t().changeColor}>{t().low}</span>
 													<span class="text-slate-500 font-medium ml-1">C</span>
 													<span class={liveColor}>{closePriceStr}</span>
-													<span class={`${liveColor} ml-1`}>
+													<span class={[liveColor, "ml-1"]}>
 														{liveChangeStr}
 													</span>
 													<span class={liveColor}>({liveChangePctStr})</span>
@@ -2225,10 +2248,14 @@ export default function BTCChart() {
 									</div>
 								</Show>
 
-								{/* Indicators - stacked vertically on mobile, flex-wrap on desktop */}
 								<Show when={Object.values(indicators()).some((v) => v)}>
 									<div
-										class={`bg-black/20 p-1.5 rounded w-fit ${isMobile() ? "flex flex-col gap-0.5" : "flex flex-wrap gap-x-3 gap-y-px"}`}
+										class={[
+											"bg-black/20 p-1.5 rounded w-fit",
+											isMobile()
+												? "flex flex-col gap-0.5"
+												: "flex flex-wrap gap-x-3 gap-y-px",
+										]}
 									>
 										<Show when={indicators().tdSeq && t().tdLabel}>
 											<div class="flex items-center gap-1.5 text-[10px] leading-none font-bold opacity-90">

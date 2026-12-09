@@ -1,7 +1,6 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { SUPPORTED_ASSETS, ASSET_MAP } from "../lib/constants";
+import { createSignal, For, onSettled, Show } from "solid-js";
+import { ASSET_MAP, SUPPORTED_ASSETS } from "../lib/constants";
 import { formatCryptoPrice } from "../lib/format";
-import { globalStore } from "../lib/store";
 
 interface PriceAlert {
 	id: string;
@@ -12,35 +11,11 @@ interface PriceAlert {
 }
 
 const previousPrices: Record<string, number> = {};
-	let ws: WebSocket | null = null;
-	const subscribedSymbols = new Set<string>();
-	let connecting = false;
-	let reconnectTimer: number | null = null;
-	const recentlyTriggered = new Set<string>();
-
-	const clearRecentlyTriggered = () => {
-		recentlyTriggered.clear();
-	};
-
-const sendTelegramMessage = async (message: string): Promise<void> => {
-	const botToken = import.meta.env.VITE_TELEGRAM_BOT_TOKEN;
-	const chatId = import.meta.env.VITE_TELEGRAM_CHAT_ID;
-	if (!botToken || !chatId) return;
-
-	try {
-		await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				chat_id: chatId,
-				text: message,
-				parse_mode: "HTML",
-			}),
-		});
-	} catch {
-		// ignore
-	}
-};
+let ws: WebSocket | null = null;
+const subscribedSymbols = new Set<string>();
+let connecting = false;
+let reconnectTimer: number | null = null;
+const recentlyTriggered = new Set<string>();
 
 const connectWs = (
 	symbols: string[],
@@ -64,7 +39,12 @@ const connectWs = (
 	let pingTimer: number | null = null;
 	newWs.onopen = () => {
 		connecting = false;
-		console.log("[PriceAlerts] WS connected, state:", newWs.readyState, " subscribing to", unique);
+		console.log(
+			"[PriceAlerts] WS connected, state:",
+			newWs.readyState,
+			" subscribing to",
+			unique,
+		);
 
 		pingTimer = window.setInterval(() => {
 			if (newWs.readyState === WebSocket.OPEN) {
@@ -93,7 +73,11 @@ const connectWs = (
 	newWs.onmessage = (event) => {
 		try {
 			const msg = JSON.parse(event.data);
-			console.log("[PriceAlerts] WS message:", msg.channel, msg.data?.length || 1);
+			console.log(
+				"[PriceAlerts] WS message:",
+				msg.channel,
+				msg.data?.length || 1,
+			);
 			if (msg.channel !== "trades" || !Array.isArray(msg.data)) return;
 
 			const tradesByCoin = new Map<string, number>();
@@ -114,7 +98,14 @@ const connectWs = (
 				const coin = asset?.hlSymbol || sym;
 				const px = tradesByCoin.get(coin) || tradesByCoin.get(sym);
 				if (!px) {
-					console.log("[PriceAlerts] no price for", sym, "(coin:", coin, ") available:", [...tradesByCoin.keys()]);
+					console.log(
+						"[PriceAlerts] no price for",
+						sym,
+						"(coin:",
+						coin,
+						") available:",
+						[...tradesByCoin.keys()],
+					);
 					return alert;
 				}
 
@@ -122,12 +113,23 @@ const connectWs = (
 				previousPrices[sym] = px;
 
 				const target = Number(alert.targetPrice);
-				const crossedUp =
-					prev > 0 && prev < target && px >= target;
-				const crossedDown =
-					prev > 0 && prev > target && px <= target;
+				const crossedUp = prev > 0 && prev < target && px >= target;
+				const crossedDown = prev > 0 && prev > target && px <= target;
 
-				console.log("[PriceAlerts]", sym, "px=", px, "target=", target, "prev=", prev, "match=", crossedUp || crossedDown, "triggered=", alert.triggered);
+				console.log(
+					"[PriceAlerts]",
+					sym,
+					"px=",
+					px,
+					"target=",
+					target,
+					"prev=",
+					prev,
+					"match=",
+					crossedUp || crossedDown,
+					"triggered=",
+					alert.triggered,
+				);
 
 				if (
 					(crossedUp || crossedDown) &&
@@ -165,7 +167,14 @@ const connectWs = (
 		}
 		ws = null;
 		subscribedSymbols.clear();
-		console.log("[PriceAlerts] WS disconnected, code:", event.code, "reason:", event.reason, "wasClean:", event.wasClean);
+		console.log(
+			"[PriceAlerts] WS disconnected, code:",
+			event.code,
+			"reason:",
+			event.reason,
+			"wasClean:",
+			event.wasClean,
+		);
 
 		if (!event.wasClean) {
 			reconnectTimer = window.setTimeout(() => {
@@ -231,7 +240,7 @@ export default function PriceAlerts() {
 	const fetchAlerts = async () => {
 		try {
 			const res = await fetch("/api/alerts");
-			const data = await res.json();
+			const data = (await res.json()) as PriceAlert[];
 			setAlerts(data);
 			const symbols = data.map((a) => a.symbol || "BTC");
 			connectWs(symbols, setAlerts, alerts);
@@ -240,41 +249,39 @@ export default function PriceAlerts() {
 		}
 	};
 
-	onMount(fetchAlerts);
-	onMount(loadFavorites);
+	onSettled(() => {
+		void fetchAlerts();
+		void loadFavorites();
+		const pollTimer = window.setInterval(() => {
+			void fetchAlerts();
+		}, 30_000);
 
-	let pollTimer: number | null = null;
-	onMount(() => {
-		pollTimer = window.setInterval(fetchAlerts, 30_000);
-	});
-
-	onCleanup(() => {
-		if (reconnectTimer !== null) {
-			window.clearTimeout(reconnectTimer);
-			reconnectTimer = null;
-		}
-		if (pollTimer !== null) {
+		return () => {
+			if (reconnectTimer !== null) {
+				window.clearTimeout(reconnectTimer);
+				reconnectTimer = null;
+			}
 			window.clearInterval(pollTimer);
-			pollTimer = null;
-		}
-		if (ws) {
-			ws.close();
-			ws = null;
-		}
-		subscribedSymbols.clear();
-		recentlyTriggered.clear();
+			if (ws) {
+				ws.close();
+				ws = null;
+			}
+			subscribedSymbols.clear();
+			recentlyTriggered.clear();
+		};
 	});
 
 	const addAlert = async (e: Event) => {
 		e.preventDefault();
-		if (!newPrice() || loading()) return;
+		const price = newPrice();
+		if (!price || loading()) return;
 		setLoading(true);
 		try {
 			await fetch("/api/alerts", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
-					targetPrice: newPrice(),
+					targetPrice: price,
 					symbol: selectedSymbol(),
 				}),
 			});
@@ -326,7 +333,7 @@ export default function PriceAlerts() {
 		const allIds = alerts().map((a) => a.id);
 		const current = selectedIds();
 		if (current.size === allIds.length && allIds.length > 0) {
-			setSelectedIds(new Set());
+			setSelectedIds(new Set<string>());
 		} else {
 			setSelectedIds(new Set(allIds));
 		}
@@ -342,7 +349,7 @@ export default function PriceAlerts() {
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ type: "DELETE_BATCH", ids }),
 			});
-			setSelectedIds(new Set());
+			setSelectedIds(new Set<string>());
 			await fetchAlerts();
 		} catch (e) {
 			console.error(e);
@@ -390,7 +397,7 @@ export default function PriceAlerts() {
 							setAssetSearchQuery("");
 						}}
 					>
-						<span>{selectedSymbol()}/USD</span>
+						<span>{selectedSymbol()}/USDC</span>
 					</button>
 					<span class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 text-xs pointer-events-none">
 						▼
@@ -407,10 +414,7 @@ export default function PriceAlerts() {
 								/>
 							</div>
 							<Show
-								when={
-									!assetSearchQuery() &&
-									favoriteAssets().length > 0
-								}
+								when={!assetSearchQuery() && favoriteAssets().length > 0}
 							>
 								<div class="px-2 py-1 border-b border-white/5">
 									<span class="text-[10px] font-bold text-amber-400 uppercase tracking-wider">
@@ -418,19 +422,18 @@ export default function PriceAlerts() {
 									</span>
 								</div>
 								<div class="max-h-32 overflow-y-auto no-scrollbar">
-									<For
-										each={favoriteAssets()}
-									>
+									<For each={favoriteAssets()}>
 										{(favSymbol) => {
 											const asset = ASSET_MAP[favSymbol];
 											if (!asset) return null;
 											return (
 												<div
-													class={`w-full flex items-center gap-2 px-3 py-2 text-xs cursor-pointer transition-colors ${
+													class={[
+														"w-full flex items-center gap-2 px-3 py-2 text-xs cursor-pointer transition-colors",
 														selectedSymbol() === asset.symbol
 															? "bg-indigo-500/20 text-indigo-300"
-															: "text-slate-300 hover:bg-white/5"
-													}`}
+															: "text-slate-300 hover:bg-white/5",
+													]}
 													onClick={() => {
 														setSelectedSymbol(asset.symbol);
 														setShowAssetDropdown(false);
@@ -443,7 +446,7 @@ export default function PriceAlerts() {
 														type="button"
 														onClick={(e) => {
 															e.stopPropagation();
-															toggleFavorite(asset.symbol);
+															void toggleFavorite(asset.symbol);
 														}}
 														class="ml-auto p-0.5 hover:bg-white/10 rounded transition-colors"
 													>
@@ -474,11 +477,12 @@ export default function PriceAlerts() {
 								>
 									{(asset) => (
 										<div
-											class={`w-full flex items-center gap-2 px-3 py-2 text-xs cursor-pointer transition-colors ${
+											class={[
+												"w-full flex items-center gap-2 px-3 py-2 text-xs cursor-pointer transition-colors",
 												selectedSymbol() === asset.symbol
 													? "bg-indigo-500/20 text-indigo-300"
-													: "text-slate-300 hover:bg-white/5"
-											}`}
+													: "text-slate-300 hover:bg-white/5",
+											]}
 											onClick={() => {
 												setSelectedSymbol(asset.symbol);
 												setShowAssetDropdown(false);
@@ -492,7 +496,7 @@ export default function PriceAlerts() {
 												}
 											}}
 											role="option"
-											tabIndex={0}
+											tabindex={0}
 										>
 											<span class="font-bold">{asset.symbol}</span>
 											<span class="text-slate-500">{asset.name}</span>
@@ -500,16 +504,17 @@ export default function PriceAlerts() {
 												type="button"
 												onClick={(e) => {
 													e.stopPropagation();
-													toggleFavorite(asset.symbol);
+													void toggleFavorite(asset.symbol);
 												}}
 												class="ml-auto p-0.5 hover:bg-white/10 rounded transition-colors"
 											>
 												<svg
-													class={`w-3.5 h-3.5 ${
+													class={[
+														"w-3.5 h-3.5",
 														favoriteAssets().includes(asset.symbol)
 															? "text-amber-400"
-															: "text-slate-600 hover:text-slate-400"
-													}`}
+															: "text-slate-600 hover:text-slate-400",
+													]}
 													fill="currentColor"
 													viewBox="0 0 20 20"
 												>
@@ -567,25 +572,39 @@ export default function PriceAlerts() {
 					{(alert) => {
 						const isEnabled = alert.enabled === "true";
 						const isTriggered = alert.triggered === "true";
-						const isSelected = selectedIds().has(alert.id);
+						const isSelected = () => selectedIds().has(alert.id);
 
 						return (
 							<div
-								class={`flex items-center justify-between p-4 rounded-2xl border transition-all ${isSelected ? "bg-indigo-500/10 border-indigo-500/30" : isEnabled ? "bg-white/5 border-white/10" : "bg-black/20 border-white/5 opacity-60"}`}
+								class={[
+									"flex items-center justify-between p-4 rounded-2xl border transition-all",
+									isSelected()
+										? "bg-indigo-500/10 border-indigo-500/30"
+										: isEnabled
+											? "bg-white/5 border-white/10"
+											: "bg-black/20 border-white/5 opacity-60",
+								]}
 							>
 								<div class="flex items-center gap-4">
 									<input
 										type="checkbox"
-										checked={isSelected}
+										checked={isSelected()}
 										onChange={() => toggleSelect(alert.id)}
 										class="w-4 h-4 rounded border-white/20 bg-black/40 text-indigo-500 focus:ring-indigo-500 focus:ring-offset-0 cursor-pointer shrink-0"
 									/>
 									<div
-										class={`w-2 h-2 rounded-full ${isEnabled ? (isTriggered ? "bg-amber-400" : "bg-emerald-400") : "bg-slate-600"}`}
+										class={[
+											"w-2 h-2 rounded-full",
+											isEnabled
+												? isTriggered
+													? "bg-amber-400"
+													: "bg-emerald-400"
+												: "bg-slate-600",
+										]}
 									/>
 									<div>
 										<div class="text-white font-bold font-mono">
-											{alert.symbol}/USD:{" "}
+											{alert.symbol}/USDC:{" "}
 											{formatCryptoPrice(Number(alert.targetPrice), "USD")}
 										</div>
 										<div class="text-[10px] text-slate-500 uppercase font-bold tracking-wider">
@@ -598,7 +617,12 @@ export default function PriceAlerts() {
 									<button
 										type="button"
 										onClick={() => toggleAlert(alert.id, isEnabled)}
-										class={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${isEnabled ? "bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30" : "bg-zinc-800 text-slate-500 hover:bg-zinc-700"}`}
+										class={[
+											"px-3 py-1.5 rounded-lg text-xs font-black transition-all",
+											isEnabled
+												? "bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30"
+												: "bg-zinc-800 text-slate-500 hover:bg-zinc-700",
+										]}
 									>
 										{isEnabled ? "ON" : "OFF"}
 									</button>

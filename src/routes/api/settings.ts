@@ -1,9 +1,9 @@
-import { json } from "@solidjs/router";
 import { eq } from "drizzle-orm";
+import type { APIHandler } from "filesystem-routing/api";
 import { db } from "../../lib/db";
 import { type NewUserSettings, userSettings } from "../../lib/db/schema";
 
-export async function GET() {
+export const GET: APIHandler = async () => {
 	try {
 		let settings = await db
 			.select()
@@ -18,7 +18,7 @@ export async function GET() {
 				.from(userSettings)
 				.where(eq(userSettings.id, "default"));
 		}
-		return json({
+		return Response.json({
 			interval: settings[0].interval,
 			favoriteIntervals: settings[0].favoriteIntervals
 				? JSON.parse(settings[0].favoriteIntervals)
@@ -35,11 +35,14 @@ export async function GET() {
 		});
 	} catch (e) {
 		console.error(e);
-		return json({ error: "Failed to fetch settings" }, { status: 500 });
+		return Response.json(
+			{ error: "Failed to fetch settings" },
+			{ status: 500 },
+		);
 	}
-}
+};
 
-export async function POST({ request }: { request: Request }) {
+export const POST: APIHandler = async ({ request }) => {
 	try {
 		const body = await request.json();
 		const {
@@ -81,7 +84,10 @@ export async function POST({ request }: { request: Request }) {
 		}
 
 		if (Object.keys(updateData).length <= 1) {
-			return json({ error: "No valid data to update" }, { status: 400 });
+			return Response.json(
+				{ error: "No valid data to update" },
+				{ status: 400 },
+			);
 		}
 
 		await db
@@ -92,9 +98,12 @@ export async function POST({ request }: { request: Request }) {
 				set: updateData,
 			});
 
-		return json({ success: true });
+		return Response.json({ success: true });
 	} catch (e) {
 		console.error(e);
-		return json({ error: "Failed to update settings" }, { status: 500 });
+		return Response.json(
+			{ error: "Failed to update settings" },
+			{ status: 500 },
+		);
 	}
-}
+};

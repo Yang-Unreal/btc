@@ -1,5 +1,5 @@
-import { json } from "@solidjs/router";
 import { formatPrice, formatSize } from "@nktkas/hyperliquid/utils";
+import type { APIHandler } from "filesystem-routing/api";
 import { getConverter, getHL } from "../../../lib/hyperliquid";
 
 /** Price buffer applied to the mid to ensure an aggressive market fill. */
@@ -16,19 +16,22 @@ function parseBool(value: unknown): boolean {
 	return value === true || value === "true" || value === "1";
 }
 
-export async function POST({ request }: { request: Request }) {
+export const POST: APIHandler = async ({ request }) => {
 	try {
 		const body = (await request.json()) as OrderRequestBody;
 
 		const coin = typeof body.coin === "string" ? body.coin.trim() : "";
 		if (!coin) {
-			return json({ error: "coin is required" }, { status: 400 });
+			return Response.json({ error: "coin is required" }, { status: 400 });
 		}
 
 		const isBuy = parseBool(body.isBuy);
 		const size = Number(body.size);
 		if (!Number.isFinite(size) || size <= 0) {
-			return json({ error: "size must be a number greater than 0" }, { status: 400 });
+			return Response.json(
+				{ error: "size must be a number greater than 0" },
+				{ status: 400 },
+			);
 		}
 
 		let leverage = Number(body.leverage);
@@ -40,7 +43,10 @@ export async function POST({ request }: { request: Request }) {
 		const converter = await getConverter();
 		const assetId = converter.getAssetId(coin);
 		if (assetId === undefined) {
-			return json({ error: `Unknown or unsupported coin: ${coin}` }, { status: 400 });
+			return Response.json(
+				{ error: `Unknown or unsupported coin: ${coin}` },
+				{ status: 400 },
+			);
 		}
 		const szDecimals = converter.getSzDecimals(coin) ?? 0;
 
@@ -57,11 +63,17 @@ export async function POST({ request }: { request: Request }) {
 		const mids = await hl.info.allMids();
 		const midStr = mids[coin];
 		if (!midStr) {
-			return json({ error: `No market price available for ${coin}` }, { status: 400 });
+			return Response.json(
+				{ error: `No market price available for ${coin}` },
+				{ status: 400 },
+			);
 		}
 		const mid = Number(midStr);
 		if (!Number.isFinite(mid) || mid <= 0) {
-			return json({ error: `Invalid market price for ${coin}` }, { status: 400 });
+			return Response.json(
+				{ error: `Invalid market price for ${coin}` },
+				{ status: 400 },
+			);
 		}
 
 		const price = mid * (isBuy ? 1 + PRICE_TOLERANCE : 1 - PRICE_TOLERANCE);
@@ -82,10 +94,10 @@ export async function POST({ request }: { request: Request }) {
 			grouping: "na",
 		});
 
-		return json({ result });
+		return Response.json({ result });
 	} catch (e) {
 		console.error("Hyperliquid order failed:", e);
 		const message = e instanceof Error ? e.message : "Order placement failed";
-		return json({ error: message }, { status: 500 });
+		return Response.json({ error: message }, { status: 500 });
 	}
-}
+};

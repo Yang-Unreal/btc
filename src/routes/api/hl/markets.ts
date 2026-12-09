@@ -1,4 +1,4 @@
-import { json } from "@solidjs/router";
+import type { APIHandler } from "filesystem-routing/api";
 import { getAddress, getHL, HL_NETWORK_LABEL } from "../../../lib/hyperliquid";
 
 interface MarketInfo {
@@ -8,7 +8,7 @@ interface MarketInfo {
 	mid: string | null;
 }
 
-export async function GET() {
+export const GET: APIHandler = async () => {
 	try {
 		const hl = getHL();
 		const [meta, mids] = await Promise.all([hl.info.meta(), hl.info.allMids()]);
@@ -23,7 +23,7 @@ export async function GET() {
 			}))
 			.sort((a, b) => a.symbol.localeCompare(b.symbol));
 
-		return json({
+		return Response.json({
 			network: HL_NETWORK_LABEL,
 			address: await getAddress(),
 			markets,
@@ -31,6 +31,6 @@ export async function GET() {
 	} catch (e) {
 		console.error("Failed to load Hyperliquid markets:", e);
 		const message = e instanceof Error ? e.message : "Failed to load markets";
-		return json({ error: message }, { status: 500 });
+		return Response.json({ error: message }, { status: 500 });
 	}
-}
+};

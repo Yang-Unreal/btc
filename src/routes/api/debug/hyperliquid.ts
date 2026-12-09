@@ -1,8 +1,8 @@
-import { json } from "@solidjs/router";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { APIHandler } from "filesystem-routing/api";
 
-export async function GET() {
+export const GET: APIHandler = async () => {
 	const diagnostics: Record<string, unknown> = {
 		nodeVersion: process.version,
 		platform: process.platform,
@@ -19,23 +19,23 @@ export async function GET() {
 	};
 
 	try {
-		const rootNoble = join("/app", ".output", "server", "node_modules", "@noble", "hashes");
+		const rootNoble = join(process.cwd(), "node_modules", "@noble", "hashes");
 		const pkgPath = join(rootNoble, "package.json");
-
-		diagnostics.patch = {
-			rootCryptoExists: existsSync(join(rootNoble, "crypto.js")),
-			rootExportsCrypto: false,
-			nitroCryptoExists: existsSync(
-				join("/app", ".output", "server", "node_modules", ".nitro", "@noble", "hashes@1.8.0", "crypto.js"),
-			),
-		};
-
+		let rootExportsCrypto = false;
 		if (existsSync(pkgPath)) {
 			const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-			diagnostics.patch.rootExportsCrypto = Boolean(pkg.exports?.["./crypto"]);
+			rootExportsCrypto = Boolean(pkg.exports?.["./crypto"]);
 		}
 
-		const mod = await import("@noble/hashes/crypto");
+		diagnostics.nobleHashes = {
+			rootCryptoExists: existsSync(join(rootNoble, "crypto.js")),
+			rootExportsCrypto,
+		};
+
+		const cryptoModId = "@noble/hashes/crypto";
+		const mod = (await import(/* @vite-ignore */ cryptoModId)) as {
+			crypto?: unknown;
+		};
 		diagnostics.moduleResolution = {
 			resolvable: true,
 			hasCryptoExport: typeof mod?.crypto !== "undefined",
@@ -59,7 +59,9 @@ export async function GET() {
 		diagnostics.hyperliquid = {
 			network: HL_NETWORK_LABEL,
 			address,
-			marketsAvailable: meta.universe.filter((u: { isDelisted?: boolean }) => !u.isDelisted).length,
+			marketsAvailable: meta.universe.filter(
+				(u: { isDelisted?: boolean }) => !u.isDelisted,
+			).length,
 		};
 	} catch (e) {
 		diagnostics.hyperliquid = {
@@ -67,5 +69,5 @@ export async function GET() {
 		};
 	}
 
-	return json(diagnostics);
-}
+	return Response.json(diagnostics);
+};

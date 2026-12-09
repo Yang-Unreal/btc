@@ -3,8 +3,6 @@ import { ASSET_MAP } from "../lib/constants";
 import { assertDb, db } from "../lib/db";
 import { priceAlerts } from "../lib/db/schema";
 
-assertDb();
-
 const HL_WS = "wss://api.hyperliquid.xyz/ws";
 const CHECK_INTERVAL_MS = 30_000;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
@@ -14,8 +12,8 @@ type Subscription = { coin: string; hlKey: string };
 
 const state = {
 	ws: null as WebSocket | null,
-	pingTimer: null as number | null,
-	reconnectTimer: null as number | null,
+	pingTimer: null as ReturnType<typeof setInterval> | null,
+	reconnectTimer: null as ReturnType<typeof setTimeout> | null,
 	subscriptions: new Map<string, Subscription>(),
 	previousPrices: {} as Record<string, number>,
 	connecting: false,
@@ -194,7 +192,7 @@ function connect() {
 				return;
 
 			if (msg.channel === "trades" && Array.isArray(msg.data)) {
-				console.log("[price-alerts-ws] trades received, count:", msg.data.length, "coins:", msg.data.map(t => t.coin));
+				console.log("[price-alerts-ws] trades received, count:", msg.data.length, "coins:", msg.data.map((t: { coin?: string }) => t.coin));
 				await handleTrade(msg.data);
 			}
 		} catch {
@@ -219,7 +217,16 @@ function connect() {
 	};
 }
 
+const PRICE_ALERT_STARTED_KEY = "__btc_price_alert_monitor_started__";
+
 export async function startPriceAlertMonitor() {
+	const g = globalThis as typeof globalThis & {
+		[PRICE_ALERT_STARTED_KEY]?: boolean;
+	};
+	if (g[PRICE_ALERT_STARTED_KEY]) return;
+	g[PRICE_ALERT_STARTED_KEY] = true;
+
+	assertDb();
 	if (typeof WebSocket === "undefined") {
 		console.log("[price-alerts-ws] WebSocket not available, skipping monitor");
 		return;

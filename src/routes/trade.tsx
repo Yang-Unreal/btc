@@ -1,16 +1,11 @@
-import {
-	type ISubscription,
-	SubscriptionClient,
-	WebSocketTransport,
-} from "@nktkas/hyperliquid";
 import { Title } from "@solidjs/meta";
 import {
-	For,
-	Show,
 	createEffect,
 	createSignal,
-	onCleanup,
-	onMount,
+	For,
+	onSettled,
+	Show,
+	untrack,
 } from "solid-js";
 
 interface Market {
@@ -66,62 +61,101 @@ export default function Trade() {
 	const selectedMarket = () =>
 		markets().find((m) => m.symbol === coin()) ?? null;
 
-	onMount(async () => {
-		try {
-			const res = await fetch("/api/hl/markets");
-			const data = (await res.json()) as MarketsResponse;
-			if (data.error) {
-				setLoadError(data.error);
-				return;
+	onSettled(() => {
+		let disposed = false;
+
+		void (async () => {
+			try {
+				const res = await fetch("/api/hl/markets");
+				const data = (await res.json()) as MarketsResponse;
+				if (disposed) return;
+
+				if (data.error) {
+					setLoadError(data.error);
+					return;
+				}
+				setMarkets(data.markets);
+				setNetwork(data.network);
+				setAddress(data.address);
+
+				const currentCoin = untrack(() => coin());
+				if (
+					data.markets.length > 0 &&
+					!data.markets.some((m) => m.symbol === currentCoin)
+				) {
+					setCoin(data.markets[0].symbol);
+				}
+			} catch (e) {
+				if (!disposed) {
+					setLoadError(
+						e instanceof Error ? e.message : "Failed to load markets",
+					);
+				}
 			}
-			setMarkets(data.markets);
-			setNetwork(data.network);
-			setAddress(data.address);
-			if (data.markets.length > 0 && !data.markets.some((m) => m.symbol === coin())) {
-				setCoin(data.markets[0].symbol);
+		})();
+
+		return () => {
+			disposed = true;
+		};
+	});
+
+	// Subscribe to trades for last price (same source as chart)
+	let priceWs: WebSocket | null = null;
+
+	createEffect(
+		() => coin(),
+		(symbol) => {
+			if (priceWs) {
+				priceWs.close();
+				priceWs = null;
 			}
+			if (!symbol) return;
 
-			const transport = new WebSocketTransport({
-				isTestnet: data.network === "Testnet",
-			});
-			const client = new SubscriptionClient({ transport });
+			priceWs = new WebSocket("wss://api.hyperliquid.xyz/ws");
 
-			let sub: ISubscription | null = null;
-			let subscribedCoin = "";
-
-			const subscribeToCoin = (symbol: string) => {
-				if (symbol === subscribedCoin || !symbol) return;
-				subscribedCoin = symbol;
-				sub?.unsubscribe().catch(() => {});
-				client
-					.activeAssetCtx({ coin: symbol }, (event) => {
-						const px = event.ctx?.midPx ?? event.ctx?.markPx;
-						if (px !== undefined) {
-							setLivePrice(px);
-							setFeedLive(true);
-						}
-					})
-					.then((s) => {
-						sub = s;
-					})
-					.catch((e) => {
-						subscribedCoin = "";
-						setFeedLive(false);
-						console.error("Hyperliquid live price feed failed:", e);
-					});
+			priceWs.onopen = () => {
+				priceWs?.send(
+					JSON.stringify({
+						method: "subscribe",
+						subscription: { type: "trades", coin: symbol },
+					}),
+				);
 			};
 
-			subscribeToCoin(coin());
-			createEffect(() => subscribeToCoin(coin()));
+			priceWs.onmessage = (event) => {
+				try {
+					const msg = JSON.parse(event.data);
+					if (
+						msg.channel === "trades" &&
+						Array.isArray(msg.data) &&
+						msg.data.length > 0
+					) {
+						const lastTrade = msg.data[msg.data.length - 1];
+						if (lastTrade?.coin === symbol && lastTrade?.px) {
+							setLivePrice(lastTrade.px);
+							setFeedLive(true);
+						}
+					}
+				} catch (e) {
+					console.error("Trade price WS error:", e);
+				}
+			};
 
-			onCleanup(() => {
-				sub?.unsubscribe().catch(() => {});
-				transport.close();
-			});
-		} catch (e) {
-			setLoadError(e instanceof Error ? e.message : "Failed to load markets");
-		}
-	});
+			priceWs.onclose = () => {
+				priceWs = null;
+				setFeedLive(false);
+			};
+
+			priceWs.onerror = () => {
+				setFeedLive(false);
+			};
+
+			return () => {
+				if (priceWs) priceWs.close();
+				priceWs = null;
+			};
+		},
+	);
 
 	const submit = async () => {
 		setSubmitting(true);
@@ -176,11 +210,12 @@ export default function Trade() {
 					</div>
 					<Show when={network()}>
 						<span
-							class={`badge-directive ${
+							class={[
+								"badge-directive",
 								network() === "Testnet"
 									? "text-amber-300 border-amber-500/40"
-									: "text-rose-300 border-rose-500/40"
-							}`}
+									: "text-rose-300 border-rose-500/40",
+							]}
 						>
 							{network()} · {address().slice(0, 6)}…{address().slice(-4)}
 						</span>
@@ -215,7 +250,7 @@ export default function Trade() {
 									onChange={(e) => setCoin(e.currentTarget.value)}
 								>
 									<For each={markets()}>
-										{(m) => <option value={m.symbol}>{m.symbol}-USD</option>}
+										{(m) => <option value={m.symbol}>{m.symbol}/USDC</option>}
 									</For>
 								</select>
 							</label>
@@ -244,22 +279,24 @@ export default function Trade() {
 							<button
 								type="button"
 								onClick={() => setIsBuy(true)}
-								class={`py-3 rounded-lg font-bold uppercase tracking-widest text-sm transition-all ${
+								class={[
+									"py-3 rounded-lg font-bold uppercase tracking-widest text-sm transition-all",
 									isBuy()
 										? "bg-emerald-600/30 border border-emerald-500/60 text-emerald-300 shadow-lg shadow-emerald-500/20"
-										: "bg-white/5 border border-white/10 text-slate-400 hover:text-slate-200"
-								}`}
+										: "bg-white/5 border border-white/10 text-slate-400 hover:text-slate-200",
+								]}
 							>
 								Buy / Long
 							</button>
 							<button
 								type="button"
 								onClick={() => setIsBuy(false)}
-								class={`py-3 rounded-lg font-bold uppercase tracking-widest text-sm transition-all ${
+								class={[
+									"py-3 rounded-lg font-bold uppercase tracking-widest text-sm transition-all",
 									!isBuy()
 										? "bg-rose-600/30 border border-rose-500/60 text-rose-300 shadow-lg shadow-rose-500/20"
-										: "bg-white/5 border border-white/10 text-slate-400 hover:text-slate-200"
-								}`}
+										: "bg-white/5 border border-white/10 text-slate-400 hover:text-slate-200",
+								]}
 							>
 								Sell / Short
 							</button>
@@ -267,7 +304,9 @@ export default function Trade() {
 
 						{/* Size */}
 						<label class="block">
-							<span class="label-mono text-slate-400">Size ({coin()} units)</span>
+							<span class="label-mono text-slate-400">
+								Size ({coin()} units)
+							</span>
 							<input
 								type="number"
 								min="0"
@@ -283,7 +322,9 @@ export default function Trade() {
 						<label class="block">
 							<div class="flex items-center justify-between">
 								<span class="label-mono text-slate-400">Leverage</span>
-								<span class="data-value text-indigo-300 text-sm">{leverage()}x</span>
+								<span class="data-value text-indigo-300 text-sm">
+									{leverage()}x
+								</span>
 							</div>
 							<input
 								type="range"
@@ -300,13 +341,14 @@ export default function Trade() {
 							type="button"
 							disabled={!canSubmit()}
 							onClick={submit}
-							class={`w-full py-3.5 rounded-lg font-bold uppercase tracking-widest text-sm transition-all ${
+							class={[
+								"w-full py-3.5 rounded-lg font-bold uppercase tracking-widest text-sm transition-all",
 								canSubmit()
 									? isBuy()
 										? "bg-linear-to-r from-emerald-600 to-emerald-700 text-white hover:opacity-90 shadow-lg shadow-emerald-500/20"
 										: "bg-linear-to-r from-rose-600 to-rose-700 text-white hover:opacity-90 shadow-lg shadow-rose-500/20"
-									: "bg-white/5 border border-white/10 text-slate-500 cursor-not-allowed"
-							}`}
+									: "bg-white/5 border border-white/10 text-slate-500 cursor-not-allowed",
+							]}
 						>
 							{submitting()
 								? "Placing order…"
@@ -314,8 +356,8 @@ export default function Trade() {
 						</button>
 
 						<p class="text-[10px] text-slate-500 leading-relaxed">
-							Market orders are executed as aggressive IOC limit orders (1% price
-							buffer). Trading involves risk — especially on leverage.
+							Market orders are executed as aggressive IOC limit orders (1%
+							price buffer). Trading involves risk — especially on leverage.
 						</p>
 					</div>
 				</Show>
