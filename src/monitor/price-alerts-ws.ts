@@ -42,7 +42,6 @@ async function sendTelegramMessage(message: string): Promise<void> {
 
 	const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
 	try {
-		console.log("[price-alerts-ws] Sending Telegram message...");
 		const res = await fetch(url, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
@@ -53,7 +52,13 @@ async function sendTelegramMessage(message: string): Promise<void> {
 			}),
 		});
 		const text = await res.text();
-		console.log("[price-alerts-ws] Telegram response:", res.status, text.slice(0, 200));
+		if (!res.ok) {
+			console.error(
+				"[price-alerts-ws] Telegram error:",
+				res.status,
+				text.slice(0, 200),
+			);
+		}
 	} catch (e) {
 		console.error("[price-alerts-ws] Telegram error:", e);
 	}
@@ -63,7 +68,6 @@ function subscribe(ws: WebSocket, coin: string) {
 	if (state.subscriptions.has(coin)) return;
 	const hlKey = ASSET_MAP[coin]?.hlSymbol || coin;
 	state.subscriptions.set(coin, { coin, hlKey });
-	console.log("[price-alerts-ws] subscribing to trades for", coin, "-> hlKey:", hlKey);
 	ws.send(
 		JSON.stringify({
 			method: "subscribe",
@@ -76,7 +80,6 @@ function unsubscribe(ws: WebSocket, coin: string) {
 	const sub = state.subscriptions.get(coin);
 	if (!sub) return;
 	state.subscriptions.delete(coin);
-	console.log("[price-alerts-ws] unsubscribing trades for", coin, "-> hlKey:", sub.hlKey);
 	ws.send(
 		JSON.stringify({
 			method: "unsubscribe",
@@ -88,7 +91,6 @@ function unsubscribe(ws: WebSocket, coin: string) {
 async function syncSubscriptions(ws: WebSocket) {
 	const alerts = await fetchActiveAlerts();
 	const needed = new Set(alerts.map((a) => a.symbol || "BTC"));
-	console.log("[price-alerts-ws] syncSubscriptions, active alerts:", alerts.length, "symbols:", [...needed]);
 
 	for (const [coin] of state.subscriptions) {
 		if (!needed.has(coin)) unsubscribe(ws, coin);
@@ -98,7 +100,12 @@ async function syncSubscriptions(ws: WebSocket) {
 	}
 }
 
-async function handleTrade(data: any[]) {
+interface TradeData {
+	coin: string;
+	px: string;
+}
+
+async function handleTrade(data: TradeData[]) {
 	const alerts = await fetchActiveAlerts();
 	if (alerts.length === 0) return;
 
@@ -119,7 +126,6 @@ async function handleTrade(data: any[]) {
 		const sym = HL_COIN_TO_SYMBOL[coin] || coin;
 		const list = bySymbol.get(sym);
 		if (!list) {
-			console.log("[price-alerts-ws] no alert for coin:", coin, "-> sym:", sym, "available:", [...bySymbol.keys()]);
 			continue;
 		}
 
@@ -130,8 +136,6 @@ async function handleTrade(data: any[]) {
 			const target = Number(alert.targetPrice);
 			const crossedUp = prev > 0 && prev < target && px >= target;
 			const crossedDown = prev > 0 && prev > target && px <= target;
-
-			console.log("[price-alerts-ws]", sym, "px=", px, "target=", target, "prev=", prev, "match=", crossedUp || crossedDown, "triggered=", alert.triggered);
 
 			if (crossedUp || crossedDown) {
 				state.recentlyTriggered.add(alert.id);
@@ -192,7 +196,6 @@ function connect() {
 				return;
 
 			if (msg.channel === "trades" && Array.isArray(msg.data)) {
-				console.log("[price-alerts-ws] trades received, count:", msg.data.length, "coins:", msg.data.map((t: { coin?: string }) => t.coin));
 				await handleTrade(msg.data);
 			}
 		} catch {
@@ -237,7 +240,10 @@ export async function startPriceAlertMonitor() {
 			await syncSubscriptions(state.ws);
 		}
 	}, CHECK_INTERVAL_MS);
-	setInterval(() => {
-		state.recentlyTriggered.clear();
-	}, 5 * 60 * 1000);
+	setInterval(
+		() => {
+			state.recentlyTriggered.clear();
+		},
+		5 * 60 * 1000,
+	);
 }

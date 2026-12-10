@@ -34,7 +34,8 @@ export const POST: APIHandler = async ({ request }) => {
 		if (symbols.length > 0) {
 			await db
 				.insert(favorites)
-				.values(symbols.map((symbol) => ({ symbol })));
+				.values(symbols.map((symbol) => ({ symbol })))
+				.onConflictDoNothing({ target: favorites.symbol });
 		}
 
 		return Response.json({ success: true });

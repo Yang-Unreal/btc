@@ -109,7 +109,6 @@ async function fetchCandles(
 
 async function sendTelegramMessage(message: string): Promise<void> {
 	if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-		console.log("[big-candle] Telegram not configured, skipping");
 		return;
 	}
 
@@ -154,7 +153,6 @@ async function evaluateCandle(tf: string, candle: Candle): Promise<void> {
 
 	const now = Date.now();
 	if (now - state.lastAlertAt < ALERT_COOLDOWN_MS) {
-		console.log(`[big-candle] ${tf} ${SYMBOL} on cooldown, skipping`);
 		return;
 	}
 	state.lastAlertAt = now;
@@ -184,9 +182,6 @@ async function evaluateCandle(tf: string, candle: Candle): Promise<void> {
 			`🚀 当前K线实体是前${COMPARE_CANDLES}根中最长的一根的 <b>${ratio.toFixed(2)}x</b>，显著放大！`,
 		].join("\n"),
 	);
-	console.log(
-		`[big-candle] ${tf} ${SYMBOL} ALERT sent: body ${ratio.toFixed(2)}x max`,
-	);
 }
 
 async function checkTimeframe(tf: string): Promise<void> {
@@ -202,7 +197,6 @@ async function checkTimeframe(tf: string): Promise<void> {
 	}
 
 	if (candles.length === 0) {
-		console.log(`[big-candle] ${tf} no candles returned`);
 		return;
 	}
 
