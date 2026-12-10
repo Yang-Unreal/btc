@@ -122,6 +122,7 @@ export default function BTCChart() {
 	let wsPingInterval: number | undefined;
 	let loadingMoreRef = false;
 	let lastLoadedSymbol = "";
+	let lastLoadedInterval = "";
 	let wsCurrentAssetSymbol = "";
 	let wsCurrentInterval = "";
 	let lastPriceUpdate = 0;
@@ -996,10 +997,17 @@ export default function BTCChart() {
 					if (cloned.length > 0) {
 						const cp = untrack(() => currentPrice());
 						const targetSymbol = asset.symbol;
+						const targetInterval = iv;
 
-						if (cp === 0 || lastLoadedSymbol !== targetSymbol) {
+						const isReset =
+							cp === 0 ||
+							lastLoadedSymbol !== targetSymbol ||
+							lastLoadedInterval !== targetInterval;
+
+						if (isReset) {
 							setCurrentPrice(cloned[cloned.length - 1].close);
 							lastLoadedSymbol = targetSymbol;
+							lastLoadedInterval = targetInterval;
 						}
 
 						try {
@@ -1023,7 +1031,12 @@ export default function BTCChart() {
 						}
 						setBtcData(cloned);
 
-						chart?.timeScale().fitContent();
+						if (isReset) {
+							const len = cloned.length;
+							const from = Math.max(0, len - 100);
+							const to = len - 1 + 12;
+							chart?.timeScale().setVisibleLogicalRange({ from, to });
+						}
 						requestAnimationFrame(() => {
 							syncAllIndicators();
 							updateLegendToLatest(cloned);
@@ -1086,6 +1099,9 @@ export default function BTCChart() {
 				timeVisible: true,
 				secondsVisible: false,
 				borderColor: "#25244a",
+				rightOffset: 12,
+				barSpacing: 6,
+				minBarSpacing: 4,
 			},
 			rightPriceScale: {
 				borderColor: "#25244a",
