@@ -12,7 +12,17 @@ const databaseUrl = process.env.DATABASE_URL || metaEnv.env?.DATABASE_URL;
 
 let dbInstance: PostgresJsDatabase<typeof schema> | undefined;
 if (databaseUrl) {
-	dbInstance = drizzle(postgres(databaseUrl), { schema });
+	const client = postgres(databaseUrl, {
+		max: 5,
+		// Recycle idle sockets before the remote server (or a NAT/firewall in
+		// between) drops them, which otherwise surfaces as ECONNRESET on the
+		// first query that reuses a dead connection.
+		idle_timeout: 30,
+		max_lifetime: 60 * 30,
+		connect_timeout: 10,
+		keep_alive: 30,
+	});
+	dbInstance = drizzle(client, { schema });
 }
 
 export const db = dbInstance as PostgresJsDatabase<typeof schema>;

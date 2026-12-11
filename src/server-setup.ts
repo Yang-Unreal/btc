@@ -9,6 +9,11 @@ const g = globalThis as typeof globalThis & {
 
 if (!g[SERVER_SETUP_KEY]) {
 	g[SERVER_SETUP_KEY] = true;
+	// Background monitors talk to a remote DB/WS; a transient network failure
+	// in one of their timers must not take the dev server down.
+	process.on("unhandledRejection", (reason) => {
+		console.error("[server] unhandled rejection:", reason);
+	});
 	startPriceAlertMonitor().catch(console.error);
 	startBigCandleMonitor();
 }

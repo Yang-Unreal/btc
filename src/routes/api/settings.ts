@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { APIHandler } from "filesystem-routing/api";
 import { db } from "../../lib/db";
+import { withDbRetry } from "../../lib/db/retry";
 import { type NewUserSettings, userSettings } from "../../lib/db/schema";
 
 export const GET: APIHandler = async () => {
@@ -90,13 +91,15 @@ export const POST: APIHandler = async ({ request }) => {
 			);
 		}
 
-		await db
-			.insert(userSettings)
-			.values({ id: "default", ...updateData })
-			.onConflictDoUpdate({
-				target: userSettings.id,
-				set: updateData,
-			});
+		await withDbRetry(() =>
+			db
+				.insert(userSettings)
+				.values({ id: "default", ...updateData })
+				.onConflictDoUpdate({
+					target: userSettings.id,
+					set: updateData,
+				}),
+		);
 
 		return Response.json({ success: true });
 	} catch (e) {

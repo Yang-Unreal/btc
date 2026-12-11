@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { ASSET_MAP } from "../lib/constants";
 import { assertDb, db } from "../lib/db";
+import { withDbRetry } from "../lib/db/retry";
 import { priceAlerts } from "../lib/db/schema";
 
 const HL_WS = "wss://api.hyperliquid.xyz/ws";
@@ -26,12 +27,17 @@ for (const [sym, cfg] of Object.entries(ASSET_MAP)) {
 }
 
 async function fetchActiveAlerts() {
-	return db
-		.select()
-		.from(priceAlerts)
-		.where(
-			and(eq(priceAlerts.enabled, "true"), eq(priceAlerts.triggered, "false")),
-		);
+	return withDbRetry(() =>
+		db
+			.select()
+			.from(priceAlerts)
+			.where(
+				and(
+					eq(priceAlerts.enabled, "true"),
+					eq(priceAlerts.triggered, "false"),
+				),
+			),
+	);
 }
 
 async function sendTelegramMessage(message: string): Promise<void> {
@@ -140,10 +146,12 @@ async function handleTrade(data: TradeData[]) {
 			if (crossedUp || crossedDown) {
 				state.recentlyTriggered.add(alert.id);
 
-				await db
-					.update(priceAlerts)
-					.set({ triggered: "true", enabled: "false", updatedAt: new Date() })
-					.where(eq(priceAlerts.id, alert.id));
+				await withDbRetry(() =>
+					db
+						.update(priceAlerts)
+						.set({ triggered: "true", enabled: "false", updatedAt: new Date() })
+						.where(eq(priceAlerts.id, alert.id)),
+				);
 
 				const timeStr = new Date().toLocaleString("zh-CN", {
 					timeZone: "Asia/Shanghai",
@@ -177,7 +185,9 @@ function connect() {
 	ws.onopen = async () => {
 		state.connecting = false;
 		console.log("[price-alerts-ws] WS connected, syncing subscriptions...");
-		await syncSubscriptions(ws);
+		await syncSubscriptions(ws).catch((e) =>
+			console.error("[price-alerts-ws] initial sync failed:", e),
+		);
 
 		state.pingTimer = setInterval(() => {
 			if (ws.readyState === WebSocket.OPEN)
@@ -185,21 +195,27 @@ function connect() {
 		}, 30_000);
 	};
 
-	ws.onmessage = async (event) => {
+	ws.onmessage = (event) => {
+		let msg: {
+			channel?: string;
+			data?: unknown;
+		};
 		try {
-			const msg = JSON.parse(event.data);
-			if (
-				!msg ||
-				msg.channel === "subscriptionResponse" ||
-				msg.channel === "pong"
-			)
-				return;
-
-			if (msg.channel === "trades" && Array.isArray(msg.data)) {
-				await handleTrade(msg.data);
-			}
+			msg = JSON.parse(event.data);
 		} catch {
-			// ignore parse errors
+			return;
+		}
+		if (
+			!msg ||
+			msg.channel === "subscriptionResponse" ||
+			msg.channel === "pong"
+		)
+			return;
+
+		if (msg.channel === "trades" && Array.isArray(msg.data)) {
+			handleTrade(msg.data).catch((e) =>
+				console.error("[price-alerts-ws] handleTrade failed:", e),
+			);
 		}
 	};
 
@@ -235,9 +251,11 @@ export async function startPriceAlertMonitor() {
 		return;
 	}
 	connect();
-	setInterval(async () => {
+	setInterval(() => {
 		if (state.ws?.readyState === WebSocket.OPEN) {
-			await syncSubscriptions(state.ws);
+			syncSubscriptions(state.ws).catch((e) =>
+				console.error("[price-alerts-ws] sync failed:", e),
+			);
 		}
 	}, CHECK_INTERVAL_MS);
 	setInterval(
