@@ -52,6 +52,12 @@ function telegramFetch(method: string, payload?: unknown): Promise<Response> {
 	return fetch(apiUrl(method), init as RequestInit);
 }
 
+const MAX_ATTEMPTS = 3;
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Sends a Telegram message. Returns false when not configured or when the
  * request failed; never throws, so callers can fire-and-forget on hot paths.
@@ -65,22 +71,39 @@ export async function sendTelegramMessage(
 		return false;
 	}
 
-	try {
-		const res = await telegramFetch("sendMessage", {
-			chat_id: CHAT_ID,
-			text: message,
-			parse_mode: "HTML",
-		});
-		const text = await res.text();
-		if (!res.ok) {
+	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+		try {
+			const res = await telegramFetch("sendMessage", {
+				chat_id: CHAT_ID,
+				text: message,
+				parse_mode: "HTML",
+			});
+			const text = await res.text();
+			if (res.ok) return true;
+
+			// 429 carries the exact retry delay; 5xx is worth a retry too.
+			const retryable = res.status === 429 || res.status >= 500;
 			console.error(`[${tag}] Telegram error:`, res.status, text.slice(0, 200));
-			return false;
+			if (!retryable || attempt === MAX_ATTEMPTS) return false;
+
+			let retryAfterMs = 0;
+			try {
+				const body = JSON.parse(text) as {
+					parameters?: { retry_after?: number };
+				};
+				const seconds = body.parameters?.retry_after;
+				if (typeof seconds === "number") retryAfterMs = seconds * 1000;
+			} catch {
+				// keep the default backoff
+			}
+			await sleep(retryAfterMs || 500 * attempt);
+		} catch (e) {
+			console.error(`[${tag}] Telegram error:`, e);
+			if (attempt === MAX_ATTEMPTS) return false;
+			await sleep(500 * attempt);
 		}
-		return true;
-	} catch (e) {
-		console.error(`[${tag}] Telegram error:`, e);
-		return false;
 	}
+	return false;
 }
 
 /**

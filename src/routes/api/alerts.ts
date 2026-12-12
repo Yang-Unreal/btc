@@ -60,22 +60,7 @@ export const POST: APIHandler = async ({ request }) => {
 				.update(priceAlerts)
 				.set(updateData)
 				.where(eq(priceAlerts.id, id));
-			notifyPriceAlertsChanged();
-			return Response.json({ success: true });
-		}
-
-		if (type === "TRIGGER") {
-			if (!id) return Response.json({ error: "ID required" }, { status: 400 });
-
-			await db
-				.update(priceAlerts)
-				.set({
-					triggered: "true",
-					enabled: "false",
-					updatedAt: new Date(),
-				})
-				.where(eq(priceAlerts.id, id));
-			notifyPriceAlertsChanged();
+			notifyPriceAlertsChanged({ rearmedId: enabled ? id : undefined });
 			return Response.json({ success: true });
 		}
 

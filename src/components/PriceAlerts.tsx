@@ -10,192 +10,6 @@ interface PriceAlert {
 	triggered: string;
 }
 
-const previousPrices: Record<string, number> = {};
-let ws: WebSocket | null = null;
-const subscribedSymbols = new Set<string>();
-let connecting = false;
-let reconnectTimer: number | null = null;
-const recentlyTriggered = new Set<string>();
-
-const connectWs = (
-	symbols: string[],
-	setAlerts: (v: PriceAlert[] | ((prev: PriceAlert[]) => PriceAlert[])) => void,
-	getAlerts: () => PriceAlert[],
-) => {
-	if (connecting) return;
-	if (ws) {
-		ws.close();
-		ws = null;
-	}
-	subscribedSymbols.clear();
-
-	const unique = [...new Set(symbols)];
-	if (unique.length === 0) return;
-
-	connecting = true;
-	const newWs = new WebSocket("wss://api.hyperliquid.xyz/ws");
-	ws = newWs;
-
-	let pingTimer: number | null = null;
-	newWs.onopen = () => {
-		connecting = false;
-		console.log(
-			"[PriceAlerts] WS connected, state:",
-			newWs.readyState,
-			" subscribing to",
-			unique,
-		);
-
-		pingTimer = window.setInterval(() => {
-			if (newWs.readyState === WebSocket.OPEN) {
-				newWs.send(JSON.stringify({ method: "ping" }));
-			}
-		}, 30_000);
-
-		for (const symbol of unique) {
-			const asset = ASSET_MAP[symbol];
-			const coin = asset?.hlSymbol || symbol;
-			try {
-				newWs.send(
-					JSON.stringify({
-						method: "subscribe",
-						subscription: { type: "trades", coin },
-					}),
-				);
-				console.log("[PriceAlerts] subscribed to", coin, "for symbol", symbol);
-				subscribedSymbols.add(symbol);
-			} catch (e) {
-				console.error("[PriceAlerts] subscribe error for", symbol, e);
-			}
-		}
-	};
-
-	newWs.onmessage = (event) => {
-		try {
-			const msg = JSON.parse(event.data);
-			console.log(
-				"[PriceAlerts] WS message:",
-				msg.channel,
-				msg.data?.length || 1,
-			);
-			if (msg.channel !== "trades" || !Array.isArray(msg.data)) return;
-
-			const tradesByCoin = new Map<string, number>();
-			for (const trade of msg.data) {
-				const px = parseFloat(trade.px);
-				if (!Number.isNaN(px)) tradesByCoin.set(trade.coin, px);
-			}
-			console.log("[PriceAlerts] prices received:", [...tradesByCoin.entries()]);
-
-			const currentAlerts = getAlerts();
-			if (currentAlerts.length === 0) return;
-
-			let changed = false;
-			const triggeredIds: string[] = [];
-			const next = currentAlerts.map((alert) => {
-				const sym = alert.symbol || "BTC";
-				const asset = ASSET_MAP[sym];
-				const coin = asset?.hlSymbol || sym;
-				const px = tradesByCoin.get(coin) || tradesByCoin.get(sym);
-				if (!px) {
-					console.log(
-						"[PriceAlerts] no price for",
-						sym,
-						"(coin:",
-						coin,
-						") available:",
-						[...tradesByCoin.keys()],
-					);
-					return alert;
-				}
-
-				const prev = previousPrices[sym] || 0;
-				previousPrices[sym] = px;
-
-				const target = Number(alert.targetPrice);
-				const crossedUp = prev > 0 && prev < target && px >= target;
-				const crossedDown = prev > 0 && prev > target && px <= target;
-
-				console.log(
-					"[PriceAlerts]",
-					sym,
-					"px=",
-					px,
-					"target=",
-					target,
-					"prev=",
-					prev,
-					"match=",
-					crossedUp || crossedDown,
-					"triggered=",
-					alert.triggered,
-				);
-
-				if (
-					(crossedUp || crossedDown) &&
-					alert.triggered === "false" &&
-					!recentlyTriggered.has(alert.id)
-				) {
-					changed = true;
-					triggeredIds.push(alert.id);
-					recentlyTriggered.add(alert.id);
-					return { ...alert, triggered: "true", enabled: "false" };
-				}
-				return alert;
-			});
-
-			if (changed) {
-				setAlerts(next);
-				for (const id of triggeredIds) {
-					fetch("/api/alerts", {
-						method: "POST",
-						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({ type: "TRIGGER", id }),
-					}).catch((err) => console.error("Failed to persist trigger", err));
-				}
-			}
-		} catch (e) {
-			console.error("[PriceAlerts] onmessage error", e);
-		}
-	};
-
-	newWs.onclose = (event) => {
-		connecting = false;
-		if (pingTimer !== null) {
-			window.clearInterval(pingTimer);
-			pingTimer = null;
-		}
-		ws = null;
-		subscribedSymbols.clear();
-		console.log(
-			"[PriceAlerts] WS disconnected, code:",
-			event.code,
-			"reason:",
-			event.reason,
-			"wasClean:",
-			event.wasClean,
-		);
-
-		if (!event.wasClean) {
-			reconnectTimer = window.setTimeout(() => {
-				const symbols = getAlerts().map((a) => a.symbol || "BTC");
-				connectWs(symbols, setAlerts, getAlerts);
-			}, 2000);
-		}
-	};
-
-	newWs.onerror = (event) => {
-		connecting = false;
-		if (pingTimer !== null) {
-			window.clearInterval(pingTimer);
-			pingTimer = null;
-		}
-		ws = null;
-		subscribedSymbols.clear();
-		console.log("[PriceAlerts] WS error event:", event);
-	};
-};
-
 export default function PriceAlerts() {
 	const [alerts, setAlerts] = createSignal<PriceAlert[]>([]);
 	const [newPrice, setNewPrice] = createSignal("");
@@ -242,8 +56,6 @@ export default function PriceAlerts() {
 			const res = await fetch("/api/alerts");
 			const data = (await res.json()) as PriceAlert[];
 			setAlerts(data);
-			const symbols = data.map((a) => a.symbol || "BTC");
-			connectWs(symbols, setAlerts, alerts);
 		} catch (e) {
 			console.error("Failed to fetch alerts", e);
 		}
@@ -252,22 +64,15 @@ export default function PriceAlerts() {
 	onSettled(() => {
 		void fetchAlerts();
 		void loadFavorites();
+		// Triggers are detected and persisted by the server monitor (which also
+		// sends Telegram). Poll so the UI reflects them without a racing
+		// client-side trigger that could suppress the notification.
 		const pollTimer = window.setInterval(() => {
 			void fetchAlerts();
-		}, 30_000);
+		}, 5_000);
 
 		return () => {
-			if (reconnectTimer !== null) {
-				window.clearTimeout(reconnectTimer);
-				reconnectTimer = null;
-			}
 			window.clearInterval(pollTimer);
-			if (ws) {
-				ws.close();
-				ws = null;
-			}
-			subscribedSymbols.clear();
-			recentlyTriggered.clear();
 		};
 	});
 
@@ -299,7 +104,6 @@ export default function PriceAlerts() {
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ type: "TOGGLE", id, enabled: !currentEnabled }),
 			});
-			recentlyTriggered.delete(id);
 			await fetchAlerts();
 		} catch (e) {
 			console.error(e);

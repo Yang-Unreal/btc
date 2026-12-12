@@ -107,8 +107,13 @@ async function refreshAlertsAndSubscriptions(): Promise<void> {
 /**
  * Called by the alerts API after a create/toggle/delete so a new alert is
  * armed immediately instead of on the next 30s reconciliation poll.
+ * `rearmedId` lets a manually re-enabled alert trigger right away even if it
+ * fired within the last few minutes.
  */
-export function notifyPriceAlertsChanged(): void {
+export function notifyPriceAlertsChanged(options?: {
+	rearmedId?: string;
+}): void {
+	if (options?.rearmedId) state.recentlyTriggered.delete(options.rearmedId);
 	debugLog(
 		`instance=${INSTANCE_ID} alerts changed, refreshing (ws=${
 			state.ws?.readyState ?? "none"
