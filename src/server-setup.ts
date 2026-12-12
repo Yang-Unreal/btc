@@ -1,3 +1,4 @@
+import { warmMarketsCache } from "./lib/hl-markets";
 import { startBigCandleMonitor } from "./monitor/big-candle-alert";
 import { startPriceAlertMonitor } from "./monitor/price-alerts-ws";
 
@@ -16,4 +17,7 @@ if (!g[SERVER_SETUP_KEY]) {
 	});
 	startPriceAlertMonitor().catch(console.error);
 	startBigCandleMonitor();
+	// Fetch the Hyperliquid market list before the first visitor arrives, so
+	// opening the trade page never waits on the upstream round trip.
+	void warmMarketsCache();
 }
