@@ -20,6 +20,7 @@
 		"lightweight-charts": "^5.2.0",
 		"postgres": "^3.4.9",
 		"solid-js": "^2.0.0",
+		"undici": "^7.30.5",
 		"viem": "^2.55.11"
 	},
 	"devDependencies": {

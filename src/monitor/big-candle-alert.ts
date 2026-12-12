@@ -1,8 +1,7 @@
+import { sendTelegramMessage, warmUpTelegram } from "../lib/telegram";
 import type { Interval } from "../lib/types";
 
 const HL_API = "https://api.hyperliquid.xyz/info";
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
 const SYMBOL = process.env.BIG_CANDLE_SYMBOL || "BTC";
 const MULTIPLIER = Number.parseFloat(process.env.BIG_CANDLE_MULTIPLIER || "2");
 const COMPARE_CANDLES = Number.parseInt(
@@ -107,35 +106,6 @@ async function fetchCandles(
 		.sort((a, b) => a.ts - b.ts);
 }
 
-async function sendTelegramMessage(message: string): Promise<void> {
-	if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-		return;
-	}
-
-	const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-	try {
-		const res = await fetch(url, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				chat_id: TELEGRAM_CHAT_ID,
-				text: message,
-				parse_mode: "HTML",
-			}),
-		});
-		const text = await res.text();
-		if (!res.ok) {
-			console.error(
-				"[big-candle] Telegram error:",
-				res.status,
-				text.slice(0, 200),
-			);
-		}
-	} catch (e) {
-		console.error("[big-candle] Telegram error:", e);
-	}
-}
-
 function candlePercent(candle: Candle): number {
 	return (candle.body / candle.open) * 100;
 }
@@ -181,6 +151,7 @@ async function evaluateCandle(tf: string, candle: Candle): Promise<void> {
 			"",
 			`🚀 当前K线实体是前${COMPARE_CANDLES}根中最长的一根的 <b>${ratio.toFixed(2)}x</b>，显著放大！`,
 		].join("\n"),
+		"big-candle",
 	);
 }
 
@@ -240,6 +211,7 @@ export function startBigCandleMonitor(): void {
 	};
 	if (g[BIG_CANDLE_STARTED_KEY]) return;
 	g[BIG_CANDLE_STARTED_KEY] = true;
+	void warmUpTelegram("big-candle");
 	for (const tf of TIMEFRAMES) {
 		const pollMs = pollIntervalFor(tf);
 		console.log(

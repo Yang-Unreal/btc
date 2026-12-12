@@ -2,6 +2,7 @@ import { desc, eq, inArray } from "drizzle-orm";
 import type { APIHandler } from "filesystem-routing/api";
 import { db } from "../../lib/db";
 import { priceAlerts } from "../../lib/db/schema";
+import { notifyPriceAlertsChanged } from "../../monitor/price-alerts-ws";
 
 export const GET: APIHandler = async () => {
 	try {
@@ -25,6 +26,7 @@ export const POST: APIHandler = async ({ request }) => {
 		if (type === "DELETE") {
 			if (!id) return Response.json({ error: "ID required" }, { status: 400 });
 			await db.delete(priceAlerts).where(eq(priceAlerts.id, id));
+			notifyPriceAlertsChanged();
 			return Response.json({ success: true });
 		}
 
@@ -34,6 +36,7 @@ export const POST: APIHandler = async ({ request }) => {
 				return Response.json({ error: "IDs array required" }, { status: 400 });
 			}
 			await db.delete(priceAlerts).where(inArray(priceAlerts.id, ids));
+			notifyPriceAlertsChanged();
 			return Response.json({ success: true });
 		}
 
@@ -57,6 +60,7 @@ export const POST: APIHandler = async ({ request }) => {
 				.update(priceAlerts)
 				.set(updateData)
 				.where(eq(priceAlerts.id, id));
+			notifyPriceAlertsChanged();
 			return Response.json({ success: true });
 		}
 
@@ -71,15 +75,13 @@ export const POST: APIHandler = async ({ request }) => {
 					updatedAt: new Date(),
 				})
 				.where(eq(priceAlerts.id, id));
+			notifyPriceAlertsChanged();
 			return Response.json({ success: true });
 		}
 
 		// Add new alert
 		if (!targetPrice) {
-			return Response.json(
-				{ error: "Target price required" },
-				{ status: 400 },
-			);
+			return Response.json({ error: "Target price required" }, { status: 400 });
 		}
 
 		await db.insert(priceAlerts).values({
@@ -88,6 +90,7 @@ export const POST: APIHandler = async ({ request }) => {
 			enabled: "true",
 			triggered: "false",
 		});
+		notifyPriceAlertsChanged();
 
 		return Response.json({ success: true });
 	} catch (e) {
