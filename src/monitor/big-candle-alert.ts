@@ -14,7 +14,7 @@ const ALERT_COOLDOWN_MS = Number.parseInt(
 	10,
 );
 
-const TIMEFRAMES = (process.env.BIG_CANDLE_TIMEFRAMES || "5m,15m,1h,4h,1d")
+const TIMEFRAMES = (process.env.BIG_CANDLE_TIMEFRAMES || "15m,1h,4h,1d")
 	.split(",")
 	.map((s) => s.trim())
 	.filter(Boolean) as Interval[];
