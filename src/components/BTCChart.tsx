@@ -68,7 +68,27 @@ interface ISeriesMarkersPrimitive {
 }
 
 const HISTORY_CACHE_TTL_MS = 5 * 60 * 1000;
+const HISTORY_CACHE_MAX_ENTRIES = 12;
 const historyCache = new Map<string, { data: BTCData[]; timestamp: number }>();
+
+const readHistoryCache = (key: string) => {
+	const entry = historyCache.get(key);
+	if (!entry) return undefined;
+	// Refresh recency so the LRU keeps recently viewed markets.
+	historyCache.delete(key);
+	historyCache.set(key, entry);
+	return entry;
+};
+
+const writeHistoryCache = (key: string, data: BTCData[]) => {
+	historyCache.delete(key);
+	historyCache.set(key, { data, timestamp: Date.now() });
+	while (historyCache.size > HISTORY_CACHE_MAX_ENTRIES) {
+		const oldest = historyCache.keys().next().value;
+		if (oldest === undefined) break;
+		historyCache.delete(oldest);
+	}
+};
 
 const IconPulse = () => (
 	<span class="relative flex h-2.5 w-2.5 mr-2">
@@ -120,12 +140,29 @@ export default function BTCChart() {
 
 	let ws: WebSocket | undefined;
 	let wsPingInterval: number | undefined;
+	let wsReconnectTimer: number | undefined;
+	let wsReconnectAttempt = 0;
+	let disposed = false;
 	let loadingMoreRef = false;
 	let lastLoadedSymbol = "";
 	let lastLoadedInterval = "";
 	let wsCurrentAssetSymbol = "";
 	let wsCurrentInterval = "";
 	let lastPriceUpdate = 0;
+
+	// Live candle stream is kept in a plain array: every existing reader used
+	// untrack(btcData()), so the signal only caused a full 3000-item copy per tick.
+	let btcData: BTCData[] = [];
+	// Wall-clock data generation, bumped on every symbol/interval reset so stale
+	// pagination responses and socket callbacks can be dropped.
+	let dataGeneration = 0;
+	let loadMoreAbort: AbortController | undefined;
+	let legendHoveredTime: number | null = null;
+
+	// Coalesce all chart work triggered by socket messages into one frame.
+	let liveFlushHandle: number | null = null;
+	let liveFlushMode: "raf" | "timeout" | null = null;
+	let liveDirty = false;
 
 	const [isLoadingMore, setIsLoadingMore] = createSignal(false);
 	const [wsConnected, setWsConnected] = createSignal(false);
@@ -352,9 +389,10 @@ export default function BTCChart() {
 		},
 	);
 
-	const [btcData, setBtcData] = createSignal<BTCData[]>([]);
 	const [tdMap, setTdMap] = createSignal<Map<number, TDState>>(new Map());
 	const [legendData, setLegendData] = createSignal<TooltipData | null>(null);
+	let hasTdState = false;
+	let lastMarkersSignature = "";
 
 	const intervals: { label: string; value: Interval }[] = [
 		{ label: "1m", value: "1m" },
@@ -437,8 +475,7 @@ export default function BTCChart() {
 	};
 
 	const calculateTDMarkers = (data: BTCData[]) => {
-		if (!untrack(() => indicators()).tdSeq || data.length < 5) {
-			setTdMap(new Map());
+		if (data.length < 5) {
 			return [];
 		}
 		const markers: SeriesMarker<UTCTimestamp>[] = [];
@@ -564,13 +601,28 @@ export default function BTCChart() {
 
 	const refreshAllMarkers = (data: BTCData[]) => {
 		if (!markersPrimitive) return;
+		const tdEnabled = !!untrack(() => indicators()).tdSeq;
 		const stableData = getStableChartData(data);
-		const tdMarkers = calculateTDMarkers(stableData);
+		const last = stableData[stableData.length - 1];
+		const signature = tdEnabled
+			? `td:${stableData.length}:${last ? `${last.time}:${last.close}` : "0"}`
+			: "off";
+		if (signature === lastMarkersSignature) return;
+		lastMarkersSignature = signature;
 
-		const allMarkers = [...tdMarkers].sort(
-			(a, b) => (a.time as number) - (b.time as number),
-		);
-		markersPrimitive.setMarkers(allMarkers);
+		if (!tdEnabled) {
+			// Only touch the reactive map when it actually holds state.
+			if (hasTdState) {
+				hasTdState = false;
+				setTdMap(new Map());
+			}
+			markersPrimitive.setMarkers([]);
+			return;
+		}
+
+		const tdMarkers = calculateTDMarkers(stableData);
+		hasTdState = true;
+		markersPrimitive.setMarkers(tdMarkers);
 	};
 
 	// --- Modified Fetch History ---
@@ -579,12 +631,13 @@ export default function BTCChart() {
 		currency: string,
 		assetSymbol: string,
 		toTimestamp?: number,
+		signal?: AbortSignal,
 	): Promise<BTCData[]> => {
 		let url = `/api/history?interval=${activeInterval}&currency=${currency}&symbol=${assetSymbol}`;
 		if (toTimestamp) {
 			url += `&to=${toTimestamp}`;
 		}
-		const response = await fetch(url);
+		const response = await fetch(url, signal ? { signal } : undefined);
 		if (!response.ok) throw new Error(`Failed to fetch: ${response.status}`);
 		const data = await response.json();
 		if (data.error) throw new Error(data.error);
@@ -616,12 +669,18 @@ export default function BTCChart() {
 	let loadMoreTimer: ReturnType<typeof setTimeout> | null = null;
 	const fetchMoreHistoricalData = async () => {
 		if (loadingMoreRef) return;
-		const currentData = untrack(() => btcData());
+		const currentData = btcData;
 		if (currentData.length === 0) return;
 
+		const generation = dataGeneration;
 		const earliestCandle = currentData[0];
 		const earliestTimeMs = (earliestCandle.time as number) * 1000;
 
+		loadMoreAbort?.abort();
+		const controller = new AbortController();
+		loadMoreAbort = controller;
+
+		loadingMoreRef = true;
 		setIsLoadingMore(true);
 		try {
 			const currentAsset = untrack(() => activeAsset());
@@ -630,22 +689,21 @@ export default function BTCChart() {
 				"USD",
 				currentAsset.hlSymbol || currentAsset.symbol,
 				earliestTimeMs,
+				controller.signal,
 			);
 
-			if (olderData.length === 0) {
-				return;
-			}
+			// Symbol/interval changed while paging: discard the stale response.
+			if (generation !== dataGeneration) return;
+			if (olderData.length === 0) return;
 
-			const existingTimes = new Set(currentData.map((d) => d.time as number));
+			const existingTimes = new Set(btcData.map((d) => d.time as number));
 			const newData = olderData.filter(
 				(d) => !existingTimes.has(d.time as number),
 			);
 
-			if (newData.length === 0) {
-				return;
-			}
+			if (newData.length === 0) return;
 
-			const mergedData = [...newData, ...currentData].sort(
+			const mergedData = [...newData, ...btcData].sort(
 				(a, b) => (a.time as number) - (b.time as number),
 			);
 
@@ -664,21 +722,76 @@ export default function BTCChart() {
 				volumeSeries.setData(volumeData);
 			}
 
-			setBtcData(mergedData);
+			btcData = mergedData;
 			syncAllIndicators();
 		} catch (err) {
+			if (err instanceof DOMException && err.name === "AbortError") return;
 			console.error("Error fetching more history:", err);
 			setError("Failed to load chart data");
 		} finally {
+			if (loadMoreAbort === controller) loadMoreAbort = undefined;
+			loadingMoreRef = false;
 			setIsLoadingMore(false);
 		}
 	};
 
+	// --- Coalesced live updates (one frame = at most one legend/TD pass) ---
+	const flushLiveUpdate = () => {
+		liveFlushHandle = null;
+		liveFlushMode = null;
+		if (!liveDirty) return;
+		liveDirty = false;
+		updateIndicatorRealtime(btcData);
+	};
+
+	const scheduleLiveUpdate = () => {
+		liveDirty = true;
+		if (liveFlushHandle !== null) return;
+		// Hidden tabs pause rAF; fall back to a timer so state stays fresh and the
+		// tab does not accumulate thousands of pending frames.
+		if (document.hidden) {
+			liveFlushMode = "timeout";
+			liveFlushHandle = window.setTimeout(flushLiveUpdate, 250);
+			return;
+		}
+		liveFlushMode = "raf";
+		liveFlushHandle = requestAnimationFrame(flushLiveUpdate);
+	};
+
+	const cancelLiveUpdate = () => {
+		if (liveFlushHandle === null) return;
+		if (liveFlushMode === "raf") cancelAnimationFrame(liveFlushHandle);
+		else window.clearTimeout(liveFlushHandle);
+		liveFlushHandle = null;
+		liveFlushMode = null;
+	};
+
 	// --- Hyperliquid WebSocket Connection ---
+	const clearWsReconnect = () => {
+		if (wsReconnectTimer === undefined) return;
+		window.clearTimeout(wsReconnectTimer);
+		wsReconnectTimer = undefined;
+	};
+
+	const scheduleWsReconnect = () => {
+		if (disposed || wsReconnectTimer !== undefined) return;
+		const delay = Math.min(
+			30_000,
+			1_000 * 2 ** Math.min(wsReconnectAttempt, 5),
+		);
+		wsReconnectAttempt += 1;
+		wsReconnectTimer = window.setTimeout(() => {
+			wsReconnectTimer = undefined;
+			if (disposed) return;
+			connectWebSocket(untrack(() => interval()), untrack(() => activeAsset()));
+		}, delay);
+	};
+
 	const connectWebSocket = (
 		activeInterval: Interval,
 		assetConfig: AssetConfig,
 	) => {
+		if (disposed) return;
 		const coin = assetConfig.hlSymbol || assetConfig.symbol;
 		const hlIntervalMapping = HL_INTERVAL_MAP[activeInterval] || "1h";
 		const isAggregated = activeInterval === "1w" || activeInterval === "1M";
@@ -711,45 +824,60 @@ export default function BTCChart() {
 			return;
 		}
 
+		clearWsReconnect();
 		if (wsPingInterval !== undefined) {
 			window.clearInterval(wsPingInterval);
 			wsPingInterval = undefined;
 		}
 		if (ws) ws.close();
-		ws = new WebSocket("wss://api.hyperliquid.xyz/ws");
+		const socket = new WebSocket("wss://api.hyperliquid.xyz/ws");
+		ws = socket;
 		wsCurrentAssetSymbol = coin;
 		wsCurrentInterval = newInterval;
 
-		ws.onopen = () => {
-			setWsConnected(true);
-			ws?.send(
-				JSON.stringify({
-					method: "subscribe",
-					subscription: { type: "candle", coin, interval: newInterval },
-				}),
-			);
-			ws?.send(
-				JSON.stringify({
-					method: "subscribe",
-					subscription: { type: "trades", coin },
-				}),
-			);
-			wsPingInterval = window.setInterval(() => {
-				if (ws?.readyState === WebSocket.OPEN)
-					ws.send(JSON.stringify({ method: "ping" }));
-			}, 30_000);
-		};
-
-		ws.onclose = () => {
-			setWsConnected(false);
+		const stopPing = () => {
 			if (wsPingInterval !== undefined) {
 				window.clearInterval(wsPingInterval);
 				wsPingInterval = undefined;
 			}
 		};
-		ws.onerror = () => setWsConnected(false);
 
-		ws.onmessage = (event) => {
+		socket.onopen = () => {
+			if (ws !== socket) return;
+			wsReconnectAttempt = 0;
+			setWsConnected(true);
+			socket.send(
+				JSON.stringify({
+					method: "subscribe",
+					subscription: { type: "candle", coin, interval: newInterval },
+				}),
+			);
+			socket.send(
+				JSON.stringify({
+					method: "subscribe",
+					subscription: { type: "trades", coin },
+				}),
+			);
+			stopPing();
+			wsPingInterval = window.setInterval(() => {
+				if (socket.readyState === WebSocket.OPEN)
+					socket.send(JSON.stringify({ method: "ping" }));
+			}, 30_000);
+		};
+
+		socket.onclose = () => {
+			if (ws !== socket) return;
+			setWsConnected(false);
+			stopPing();
+			scheduleWsReconnect();
+		};
+		socket.onerror = () => {
+			if (ws !== socket) return;
+			setWsConnected(false);
+		};
+
+		socket.onmessage = (event) => {
+			if (ws !== socket) return;
 			try {
 				const msg = JSON.parse(event.data);
 
@@ -780,11 +908,11 @@ export default function BTCChart() {
 					const candles = Array.isArray(msg.data) ? msg.data : [msg.data];
 					if (candles[0]?.isSnapshot) return;
 
-					const currentHistory = untrack(() => btcData());
-					const lastKnownTs =
-						currentHistory.length > 0
-							? (currentHistory[currentHistory.length - 1].time as number)
+					let lastKnownTs =
+						btcData.length > 0
+							? (btcData[btcData.length - 1].time as number)
 							: 0;
+					let appended = false;
 
 					for (const candle of candles) {
 						if (candle.s !== coin) continue;
@@ -825,20 +953,21 @@ export default function BTCChart() {
 
 						const isAggregated =
 							activeInterval === "1w" || activeInterval === "1M";
+						const existingLast = btcData[btcData.length - 1];
 						if (
 							isAggregated &&
-							ts === lastKnownTs &&
-							currentHistory.length > 0
+							existingLast &&
+							ts === (existingLast.time as number)
 						) {
-							const lastCandle = currentHistory[currentHistory.length - 1];
 							newData = {
 								time: ts,
-								open: lastCandle.open,
-								high: Math.max(lastCandle.high, newData.high),
-								low: Math.min(lastCandle.low, newData.low),
+								open: existingLast.open,
+								high: Math.max(existingLast.high, newData.high),
+								low: Math.min(existingLast.low, newData.low),
 								close: newData.close,
 								volume:
-									(lastCandle.volume || 0) + (prevSubVol === 0 ? 0 : subDelta),
+									(existingLast.volume || 0) +
+									(prevSubVol === 0 ? 0 : subDelta),
 							};
 						}
 
@@ -854,20 +983,19 @@ export default function BTCChart() {
 							});
 						}
 
-						let latestBtcData: BTCData[] = [];
-						setBtcData((prev) => {
-							const last = prev[prev.length - 1];
-							if (last && last.time === newData.time) {
-								const copy = [...prev];
-								copy[copy.length - 1] = newData;
-								latestBtcData = copy;
-								return copy;
-							}
-							latestBtcData = [...prev, newData];
-							return latestBtcData;
-						});
-						updateIndicatorRealtime(latestBtcData);
+						// Mutate the plain array in place: no 3000-item copy per tick.
+						const last = btcData[btcData.length - 1];
+						if (last && last.time === newData.time) {
+							btcData[btcData.length - 1] = newData;
+						} else {
+							btcData.push(newData);
+						}
+						lastKnownTs = newData.time as number;
+						appended = true;
 					}
+
+					// One batched legend/TD pass per frame instead of per message.
+					if (appended) scheduleLiveUpdate();
 				}
 			} catch (err) {
 				console.error("WebSocket message error:", err);
@@ -885,6 +1013,8 @@ export default function BTCChart() {
 
 	const updateLegendToLatest = (data: BTCData[]) => {
 		if (data.length === 0) return;
+		// Never stomp the candle the user is inspecting with a live tick.
+		if (legendHoveredTime !== null) return;
 		const lastCandle = data[data.length - 1];
 
 		const dateStr = new Date(Number(lastCandle.time) * 1000).toLocaleString(
@@ -933,7 +1063,7 @@ export default function BTCChart() {
 	};
 
 	const syncAllIndicators = () => {
-		const currentData = untrack(() => btcData());
+		const currentData = btcData;
 		const currentInd = untrack(() => indicators());
 
 		if (!chart || !candlestickSeries) return;
@@ -948,19 +1078,33 @@ export default function BTCChart() {
 	};
 
 	// --- History Memo with 5-minute TTL Cache (replaces @tanstack/solid-query) ---
+	let historyAbort: AbortController | undefined;
 	const historyMemo = createMemo(() => {
 		const iv = interval();
 		const asset = activeAsset();
 		const hlSym = asset.hlSymbol || asset.symbol;
 		const cacheKey = `${iv}:${asset.symbol}`;
-		const cached = historyCache.get(cacheKey);
+		// A new market was selected: cancel the previous in-flight request so rapid
+		// switching cannot pile up upstream fetches.
+		historyAbort?.abort();
+		historyAbort = undefined;
+		const cached = readHistoryCache(cacheKey);
 		if (cached && Date.now() - cached.timestamp < HISTORY_CACHE_TTL_MS) {
 			return cached.data;
 		}
-		return fetchHistoricalData(iv, "USD", hlSym).then((data) => {
-			historyCache.set(cacheKey, { data, timestamp: Date.now() });
-			return data;
-		});
+		const controller = new AbortController();
+		historyAbort = controller;
+		return fetchHistoricalData(iv, "USD", hlSym, undefined, controller.signal)
+			.catch((err) => {
+				if (err instanceof DOMException && err.name === "AbortError") {
+					return [] as BTCData[];
+				}
+				throw err;
+			})
+			.then((data) => {
+				if (data.length > 0) writeHistoryCache(cacheKey, data);
+				return data;
+			});
 	});
 
 	createEffect(
@@ -992,7 +1136,7 @@ export default function BTCChart() {
 					if (!ready || !candlestickSeries) return;
 
 					setError(null);
-					const cloned = [...history];
+					const cloned = history;
 
 					if (cloned.length > 0) {
 						const cp = untrack(() => currentPrice());
@@ -1005,6 +1149,15 @@ export default function BTCChart() {
 							lastLoadedInterval !== targetInterval;
 
 						if (isReset) {
+							// Invalidate in-flight pagination/socket work from the old market.
+							dataGeneration += 1;
+							loadMoreAbort?.abort();
+							loadMoreAbort = undefined;
+							cancelLiveUpdate();
+							liveDirty = false;
+							legendHoveredTime = null;
+							lastMarkersSignature = "";
+							hasTdState = false;
 							setCurrentPrice(cloned[cloned.length - 1].close);
 							lastLoadedSymbol = targetSymbol;
 							lastLoadedInterval = targetInterval;
@@ -1012,7 +1165,8 @@ export default function BTCChart() {
 
 						try {
 							markersPrimitive?.setMarkers([]);
-							setTdMap(new Map());
+							if (hasTdState) setTdMap(new Map());
+							hasTdState = false;
 						} catch {
 							/* ignore */
 						}
@@ -1029,7 +1183,7 @@ export default function BTCChart() {
 							}));
 							volumeSeries.setData(volumeData);
 						}
-						setBtcData(cloned);
+						btcData = cloned;
 
 						if (isReset) {
 							const len = cloned.length;
@@ -1165,8 +1319,7 @@ export default function BTCChart() {
 			if (crosshairRafId !== null) return;
 			crosshairRafId = requestAnimationFrame(() => {
 				crosshairRafId = null;
-				const data = untrack(() => btcData());
-				if (data.length > 0) updateLegendToLatest(data);
+				if (btcData.length > 0) updateLegendToLatest(btcData);
 			});
 		};
 
@@ -1180,25 +1333,18 @@ export default function BTCChart() {
 				param.point.y < 0 ||
 				param.point.y > chartContainer.clientHeight
 			) {
+				legendHoveredTime = null;
 				scheduleLegendUpdate();
 				lastTooltipTime = null;
 				cachedTooltipData = null;
 				return;
 			}
 
+			legendHoveredTime = param.time as number;
+
 			if (lastTooltipTime === (param.time as number) && cachedTooltipData) {
-				const candle = param.seriesData.get(candlestickSeries) as
-					| BTCData
-					| undefined;
-				const snapY = candle
-					? candlestickSeries.priceToCoordinate(candle.close)
-					: param.point.y;
-				setLegendData({
-					...cachedTooltipData,
-					x: param.point.x,
-					y: param.point.y,
-					snapY: snapY ?? param.point.y,
-				} as TooltipData);
+				// Same candle under the pointer: values are identical, and x/y/snapY
+				// are not rendered anywhere, so skip the reactive write entirely.
 				return;
 			}
 
@@ -1267,11 +1413,7 @@ export default function BTCChart() {
 
 		// --- Subscribe to visible range for infinite scroll ---
 		chart.timeScale().subscribeVisibleLogicalRangeChange((logicalRange) => {
-			if (
-				!logicalRange ||
-				loadingMoreRef ||
-				untrack(() => btcData()).length === 0
-			) {
+			if (!logicalRange || loadingMoreRef || btcData.length === 0) {
 				return;
 			}
 			if (logicalRange.from <= 200) {
@@ -1282,43 +1424,69 @@ export default function BTCChart() {
 			}
 		});
 
-		const handleResize = () => {
-			if (chart && chartContainer) {
-				chart.applyOptions({
-					width: chartContainer.clientWidth,
-					height: chartContainer.clientHeight,
-				});
+		const applyChartSize = () => {
+			if (!chart || !chartContainer) return;
+			const width = chartContainer.clientWidth;
+			const height = chartContainer.clientHeight;
+			if (width > 0 && height > 0) {
+				chart.applyOptions({ width, height });
 			}
-			setIsMobile(window.innerWidth < 640);
+		};
+
+		let resizeRafId: number | null = null;
+		const scheduleChartResize = () => {
+			if (resizeRafId !== null) return;
+			resizeRafId = requestAnimationFrame(() => {
+				resizeRafId = null;
+				applyChartSize();
+			});
+		};
+
+		const handleResize = () => {
+			const mobile = window.innerWidth < 640;
+			// Only write when the breakpoint actually flips.
+			if (mobile !== isMobile()) setIsMobile(mobile);
+			scheduleChartResize();
+		};
+
+		const handleVisibilityChange = () => {
+			if (document.hidden) return;
+			if (liveDirty) {
+				cancelLiveUpdate();
+				flushLiveUpdate();
+			}
 		};
 
 		handleResize();
 		let resizeObserver: ResizeObserver | undefined;
 		if (typeof ResizeObserver !== "undefined" && chartContainer) {
-			resizeObserver = new ResizeObserver(() => {
-				if (
-					chart &&
-					chartContainer &&
-					chartContainer.clientWidth > 0 &&
-					chartContainer.clientHeight > 0
-				) {
-					chart.applyOptions({
-						width: chartContainer.clientWidth,
-						height: chartContainer.clientHeight,
-					});
-				}
-			});
+			// ResizeObserver fires per frame at most; coalesce into one chart resize.
+			resizeObserver = new ResizeObserver(() => scheduleChartResize());
 			resizeObserver.observe(chartContainer);
 		}
 		window.addEventListener("resize", handleResize);
+		document.addEventListener("visibilitychange", handleVisibilityChange);
 
 		setChartReady(true);
 
 		return () => {
-			if (ws) ws.close();
+			disposed = true;
+			clearWsReconnect();
+			cancelLiveUpdate();
+			historyAbort?.abort();
+			historyAbort = undefined;
+			loadMoreAbort?.abort();
+			loadMoreAbort = undefined;
+			if (ws) {
+				const socket = ws;
+				ws = undefined;
+				socket.close();
+			}
 			window.removeEventListener("resize", handleResize);
 			window.removeEventListener("error", handler);
+			document.removeEventListener("visibilitychange", handleVisibilityChange);
 			if (resizeObserver) resizeObserver.disconnect();
+			if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
 			if (loadMoreTimer) clearTimeout(loadMoreTimer);
 			if (crosshairRafId !== null) cancelAnimationFrame(crosshairRafId);
 			if (wsPingInterval !== undefined) window.clearInterval(wsPingInterval);
