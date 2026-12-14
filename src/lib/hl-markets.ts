@@ -1,4 +1,4 @@
-import { getAddress, getHL, HL_NETWORK_LABEL } from "./hyperliquid";
+import { getAddress, getHL, HL_NETWORK_LABEL, HL_WS_URL } from "./hyperliquid";
 
 export interface MarketInfo {
 	symbol: string;
@@ -10,6 +10,8 @@ export interface MarketInfo {
 export interface MarketsSnapshot {
 	network: string;
 	address: string;
+	/** Network-matched market-data WebSocket endpoint (single source of truth). */
+	wsUrl: string;
 	markets: MarketInfo[];
 }
 
@@ -149,6 +151,7 @@ export async function getMarketsSnapshot(): Promise<MarketsSnapshot> {
 	return {
 		network: HL_NETWORK_LABEL,
 		address,
+		wsUrl: HL_WS_URL,
 		markets,
 	};
 }

@@ -15,6 +15,15 @@ const USE_TESTNET = (envVar("HL_TESTNET") ?? "true") !== "false";
 
 export const HL_NETWORK_LABEL = USE_TESTNET ? "Testnet" : "Mainnet";
 
+/**
+ * WebSocket endpoint for the same network the REST/order clients use. Exposed
+ * through the markets snapshot so the browser never hardcodes a network and
+ * can never stream mainnet prices into a testnet order form (or vice versa).
+ */
+export const HL_WS_URL = USE_TESTNET
+	? "wss://api.hyperliquid-testnet.xyz/ws"
+	: "wss://api.hyperliquid.xyz/ws";
+
 interface HLClients {
 	transport: HttpTransport;
 	info: InfoClient;
