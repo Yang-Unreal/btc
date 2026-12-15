@@ -1,4 +1,3 @@
-import type { JSX } from "@solidjs/web";
 import {
 	type CandlestickData,
 	CandlestickSeries,
@@ -283,6 +282,24 @@ export default function BTCChart() {
 		const raw = favoriteAssets();
 		return Array.isArray(raw) ? raw : [];
 	};
+
+	// The asset menu holds 90+ rows; filtering it inline in JSX re-read the query
+	// (and rebuilt a fresh array) for every row on every keystroke. One memo per
+	// concern computes it once per change, and the menu only mounts while open.
+	const assetQuery = createMemo(() => assetSearchQuery().trim().toLowerCase());
+	const visibleAssets = createMemo(() => {
+		const query = assetQuery();
+		if (!query) return SUPPORTED_ASSETS;
+		return SUPPORTED_ASSETS.filter(
+			(asset) =>
+				asset.symbol.toLowerCase().includes(query) ||
+				asset.name.toLowerCase().includes(query),
+		);
+	});
+	const favoriteAssetRows = createMemo(() => {
+		const favorites = new Set(getFavoriteAssets());
+		return visibleAssets().filter((asset) => favorites.has(asset.symbol));
+	});
 
 	const toggleFavorite = (symbol: string) => {
 		setFavoriteAssets((prev) => {
@@ -1708,17 +1725,7 @@ export default function BTCChart() {
 											<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1">
 												Spot Pairs
 											</div>
-											<For
-												each={SUPPORTED_ASSETS.filter(
-													(a) =>
-														a.name
-															.toLowerCase()
-															.includes(assetSearchQuery().toLowerCase()) ||
-														a.symbol
-															.toLowerCase()
-															.includes(assetSearchQuery().toLowerCase()),
-												)}
-											>
+											<For each={visibleAssets()}>
 												{(asset) => (
 													<button
 														type="button"
@@ -2054,7 +2061,7 @@ export default function BTCChart() {
 									<div class="max-h-80 overflow-y-auto no-scrollbar py-1">
 										<Show
 											when={
-												!assetSearchQuery() && getFavoriteAssets().length > 0
+												!assetSearchQuery() && favoriteAssetRows().length > 0
 											}
 										>
 											<div class="px-3 py-1.5 text-[9px] font-bold text-amber-400 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
@@ -2068,18 +2075,7 @@ export default function BTCChart() {
 												</svg>
 												Favorites
 											</div>
-											<For
-												each={SUPPORTED_ASSETS.filter(
-													(a) =>
-														getFavoriteAssets().includes(a.symbol) &&
-														(a.name
-															.toLowerCase()
-															.includes(assetSearchQuery().toLowerCase()) ||
-															a.symbol
-																.toLowerCase()
-																.includes(assetSearchQuery().toLowerCase())),
-												)}
-											>
+											<For each={favoriteAssetRows()}>
 												{(asset) => (
 													<button
 														type="button"
@@ -2146,17 +2142,7 @@ export default function BTCChart() {
 											</svg>
 											All Assets
 										</div>
-										<For
-											each={SUPPORTED_ASSETS.filter(
-												(a) =>
-													a.name
-														.toLowerCase()
-														.includes(assetSearchQuery().toLowerCase()) ||
-													a.symbol
-														.toLowerCase()
-														.includes(assetSearchQuery().toLowerCase()),
-											)}
-										>
+										<For each={visibleAssets()}>
 											{(asset) => (
 												<button
 													type="button"
