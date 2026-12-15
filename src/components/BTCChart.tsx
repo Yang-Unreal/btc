@@ -27,6 +27,11 @@ import {
 } from "solid-js";
 import { HL_INTERVAL_MAP, SUPPORTED_ASSETS } from "../lib/constants";
 import { formatCryptoPrice } from "../lib/format";
+import {
+	getSettings,
+	primeSettings,
+	readSettingsSnapshot,
+} from "../lib/settings-client";
 import type { AssetConfig, Interval } from "../lib/types";
 
 type BTCData = CandlestickData<UTCTimestamp> & {
@@ -66,6 +71,52 @@ interface TDState {
 interface ISeriesMarkersPrimitive {
 	setMarkers(markers: SeriesMarker<UTCTimestamp>[]): void;
 }
+
+/** Every interval this chart can load, shared by the dropdown and validation. */
+const intervals: { label: string; value: Interval }[] = [
+	{ label: "1m", value: "1m" },
+	{ label: "5m", value: "5m" },
+	{ label: "15m", value: "15m" },
+	{ label: "30m", value: "30m" },
+	{ label: "1H", value: "1h" },
+	{ label: "4H", value: "4h" },
+	{ label: "12H", value: "12h" },
+	{ label: "1D", value: "1d" },
+	{ label: "1W", value: "1w" },
+	{ label: "1M", value: "1M" },
+];
+
+const isInterval = (value: unknown): value is Interval =>
+	intervals.some((option) => option.value === value);
+
+const sanitizeIntervals = (value: unknown): Interval[] =>
+	Array.isArray(value) ? value.filter(isInterval) : [];
+
+/**
+ * Close a socket without the browser's "closed before the connection is
+ * established" console warning: one still handshaking is closed as soon as it
+ * settles instead of being aborted mid-connect.
+ */
+const closeSocketQuietly = (socket: WebSocket | undefined) => {
+	if (!socket) return;
+	if (socket.readyState === WebSocket.CONNECTING) {
+		const drop = () => {
+			try {
+				socket.close();
+			} catch {
+				// already closed
+			}
+		};
+		socket.addEventListener("open", drop, { once: true });
+		socket.addEventListener("error", drop, { once: true });
+		return;
+	}
+	try {
+		socket.close();
+	} catch {
+		// already closed
+	}
+};
 
 const HISTORY_CACHE_TTL_MS = 5 * 60 * 1000;
 const HISTORY_CACHE_MAX_ENTRIES = 12;
@@ -171,7 +222,17 @@ export default function BTCChart() {
 	// Volume tracking for aggregated intervals
 	const lastSubVols = new Map<number, number>();
 
-	const [interval, setInterval] = createSignal<Interval>("4h");
+	// Last known settings, read synchronously from the client snapshot. This
+	// chart is `clientOnly`, so seeding its first render from here cannot
+	// desync hydration - it just saves the wasted "default interval, then the
+	// real one" history pair on every visit.
+	const bootSettings = readSettingsSnapshot();
+	const bootInterval = isInterval(bootSettings?.interval)
+		? bootSettings.interval
+		: "4h";
+	const bootFavorites = sanitizeIntervals(bootSettings?.favoriteIntervals);
+
+	const [interval, setInterval] = createSignal<Interval>(bootInterval);
 
 	const initialAsset: AssetConfig = (() => {
 		try {
@@ -184,7 +245,12 @@ export default function BTCChart() {
 		} catch {
 			// ignore
 		}
-		return SUPPORTED_ASSETS[0];
+		// No local choice yet (or storage blocked): the snapshot already knows
+		// the saved market, which saves the first `/api/history` round trip.
+		const snapshotAsset = SUPPORTED_ASSETS.find(
+			(a) => a.symbol === bootSettings?.activeAsset,
+		);
+		return snapshotAsset ?? SUPPORTED_ASSETS[0];
 	})();
 
 	const [activeAsset, setActiveAsset] = createSignal<AssetConfig>(initialAsset);
@@ -257,18 +323,23 @@ export default function BTCChart() {
 	const [currentPrice, setCurrentPrice] = createSignal<number>(0);
 	const [chartReady, setChartReady] = createSignal(false);
 
-	const [indicators, setIndicators] = createSignal<Record<string, boolean>>({
-		tdSeq: false,
-		volume: true,
-	});
+	const [indicators, setIndicators] = createSignal<Record<string, boolean>>(
+		bootSettings?.indicators && typeof bootSettings.indicators === "object"
+			? { tdSeq: false, volume: true, ...bootSettings.indicators }
+			: { tdSeq: false, volume: true },
+	);
 
 	// Track initial settings load to prevent layout shift
 	const [settingsLoaded, setSettingsLoaded] = createSignal(false);
+	// False until the saved interval is known: a first visit has no snapshot, so
+	// the chart waits for the (shared) settings response instead of loading
+	// history twice with two different intervals.
+	const [settingsReady, setSettingsReady] = createSignal(bootSettings !== null);
 
 	// Favorite intervals
-	const [favoriteIntervals, setFavoriteIntervals] = createSignal<Interval[]>([
-		"4h",
-	]);
+	const [favoriteIntervals, setFavoriteIntervals] = createSignal<Interval[]>(
+		bootFavorites.length > 0 ? bootFavorites : ["4h"],
+	);
 	const [showIntervalDropdown, setShowIntervalDropdown] = createSignal(false);
 	let intervalDropdownRef: HTMLDivElement | undefined;
 
@@ -295,14 +366,19 @@ export default function BTCChart() {
 	onSettled(() => {
 		void (async () => {
 			try {
-				const [settingsRes, favoritesRes] = await Promise.all([
-					fetch("/api/settings"),
+				// Shared, deduplicated client cache: the nav bar asks for the same
+				// payload, so this is still a single request per boot.
+				const [settingsData, favoritesRes] = await Promise.all([
+					getSettings(),
 					fetch("/api/favorites").catch(() => null),
 				]);
-				const settingsData = await settingsRes.json();
 
 				if (settingsData.indicators) {
-					setIndicators(settingsData.indicators);
+					setIndicators({
+						tdSeq: false,
+						volume: true,
+						...settingsData.indicators,
+					});
 				}
 				if (settingsData.activeAsset) {
 					const asset = SUPPORTED_ASSETS.find(
@@ -310,18 +386,13 @@ export default function BTCChart() {
 					);
 					if (asset) setActiveAsset(asset);
 				}
-				if (settingsData.interval) {
-					const validInterval = intervals.find(
-						(i) => i.value === settingsData.interval,
-					);
-					if (validInterval) setInterval(validInterval.value as Interval);
+				if (isInterval(settingsData.interval)) {
+					setInterval(settingsData.interval);
 				}
-				if (
-					settingsData.favoriteIntervals &&
-					Array.isArray(settingsData.favoriteIntervals)
-				) {
-					setFavoriteIntervals(settingsData.favoriteIntervals as Interval[]);
-				}
+				const savedFavorites = sanitizeIntervals(
+					settingsData.favoriteIntervals,
+				);
+				if (savedFavorites.length > 0) setFavoriteIntervals(savedFavorites);
 
 				if (favoritesRes?.ok) {
 					const favData = await favoritesRes.json();
@@ -332,15 +403,21 @@ export default function BTCChart() {
 						setFavoriteAssets(favData.favorites);
 					}
 				}
-				setSettingsLoaded(true);
 			} catch (e) {
 				console.error("Failed to load settings from DB", e);
+			} finally {
+				// Release the first history request even if the fetch failed, so a
+				// broken settings endpoint can never leave the chart blank.
+				setSettingsReady(true);
 				setSettingsLoaded(true);
 			}
 		})();
 	});
 
-	// Persistence: Save settings when changed (only after loading is complete)
+	// Persistence: Save settings when changed (only after loading is complete).
+	// The first effect run after load records the saved state instead of POSTing
+	// it back: every page load used to write the same three fields to a remote DB.
+	let persistedSettings: string | null = null;
 	createEffect(
 		() => ({
 			loaded: settingsLoaded(),
@@ -350,6 +427,24 @@ export default function BTCChart() {
 		}),
 		({ loaded, currentIndicators, currentInterval, currentAssetSymbol }) => {
 			if (!loaded) return;
+			const signature = JSON.stringify([
+				currentIndicators,
+				currentInterval,
+				currentAssetSymbol,
+			]);
+			// First run after load: this is the value we just read from the DB,
+			// so record it instead of writing it straight back.
+			if (persistedSettings === null) {
+				persistedSettings = signature;
+				return;
+			}
+			if (signature === persistedSettings) return;
+			persistedSettings = signature;
+			primeSettings({
+				indicators: currentIndicators,
+				interval: currentInterval,
+				activeAsset: currentAssetSymbol,
+			});
 			fetch("/api/settings", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
@@ -363,6 +458,7 @@ export default function BTCChart() {
 	);
 
 	// Persistence: Save favorite intervals when changed
+	let persistedFavorites: string | null = null;
 	createEffect(
 		() => ({
 			loaded: settingsLoaded(),
@@ -370,22 +466,55 @@ export default function BTCChart() {
 		}),
 		({ loaded, currentFavorites }) => {
 			if (!loaded) return;
+			const signature = JSON.stringify(currentFavorites);
+			if (persistedFavorites === null) {
+				persistedFavorites = signature;
+				return;
+			}
+			if (signature === persistedFavorites) return;
+			persistedFavorites = signature;
+			primeSettings({ favoriteIntervals: currentFavorites });
 			fetch("/api/settings", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
 					favoriteIntervals: currentFavorites,
 				}),
-			}).catch((err) => console.error("Failed to save favorite intervals", err));
+			}).catch((err) =>
+				console.error("Failed to save favorite intervals", err),
+			);
 		},
 	);
 
-	// Persistence: Save favorite assets when changed
+	// Persistence: Save favorite assets when changed (skipping the load echo)
+	let persistedFavoriteAssets: string | null = null;
 	createEffect(
-		() => getFavoriteAssets(),
-		(symbols) => {
-			if (symbols.length === 0) return;
+		() => ({ loaded: settingsLoaded(), symbols: getFavoriteAssets() }),
+		({ loaded, symbols }) => {
+			if (!loaded || symbols.length === 0) return;
+			const signature = JSON.stringify(symbols);
+			if (persistedFavoriteAssets === null) {
+				persistedFavoriteAssets = signature;
+				return;
+			}
+			if (signature === persistedFavoriteAssets) return;
+			persistedFavoriteAssets = signature;
 			saveFavoritesToDb(symbols);
+		},
+	);
+
+	// Persistence: remember the selected market locally + in the boot snapshot,
+	// so the next visit paints the right chart without a settings round trip.
+	createEffect(
+		() => ({ loaded: settingsLoaded(), symbol: activeAsset().symbol }),
+		({ loaded, symbol }) => {
+			if (!loaded) return;
+			try {
+				localStorage.setItem("btc_active_asset", JSON.stringify({ symbol }));
+			} catch {
+				// ignore
+			}
+			primeSettings({ activeAsset: symbol });
 		},
 	);
 
@@ -393,19 +522,6 @@ export default function BTCChart() {
 	const [legendData, setLegendData] = createSignal<TooltipData | null>(null);
 	let hasTdState = false;
 	let lastMarkersSignature = "";
-
-	const intervals: { label: string; value: Interval }[] = [
-		{ label: "1m", value: "1m" },
-		{ label: "5m", value: "5m" },
-		{ label: "15m", value: "15m" },
-		{ label: "30m", value: "30m" },
-		{ label: "1H", value: "1h" },
-		{ label: "4H", value: "4h" },
-		{ label: "12H", value: "12h" },
-		{ label: "1D", value: "1d" },
-		{ label: "1W", value: "1w" },
-		{ label: "1M", value: "1M" },
-	];
 
 	const indicatorConfig = [
 		{
@@ -470,7 +586,13 @@ export default function BTCChart() {
 		if (data.length < 2) return data;
 
 		const lastTime = data[data.length - 1].time as number;
-		if (isCandleClosed(lastTime, untrack(() => interval()))) return data;
+		if (
+			isCandleClosed(
+				lastTime,
+				untrack(() => interval()),
+			)
+		)
+			return data;
 		return data.slice(0, -1);
 	};
 
@@ -783,7 +905,10 @@ export default function BTCChart() {
 		wsReconnectTimer = window.setTimeout(() => {
 			wsReconnectTimer = undefined;
 			if (disposed) return;
-			connectWebSocket(untrack(() => interval()), untrack(() => activeAsset()));
+			connectWebSocket(
+				untrack(() => interval()),
+				untrack(() => activeAsset()),
+			);
 		}, delay);
 	};
 
@@ -829,7 +954,7 @@ export default function BTCChart() {
 			window.clearInterval(wsPingInterval);
 			wsPingInterval = undefined;
 		}
-		if (ws) ws.close();
+		closeSocketQuietly(ws);
 		const socket = new WebSocket("wss://api.hyperliquid.xyz/ws");
 		ws = socket;
 		wsCurrentAssetSymbol = coin;
@@ -1082,6 +1207,13 @@ export default function BTCChart() {
 	const historyMemo = createMemo(() => {
 		const iv = interval();
 		const asset = activeAsset();
+		if (!settingsReady()) {
+			// First visit, no snapshot: wait for the saved interval instead of
+			// loading history with the default and resetting right after. The
+			// promise never settles because the memo is replaced the moment
+			// `settingsReady` flips, which is guaranteed in a `finally`.
+			return new Promise<BTCData[]>(() => {});
+		}
 		const hlSym = asset.hlSymbol || asset.symbol;
 		const cacheKey = `${iv}:${asset.symbol}`;
 		// A new market was selected: cancel the previous in-flight request so rapid
@@ -1480,7 +1612,7 @@ export default function BTCChart() {
 			if (ws) {
 				const socket = ws;
 				ws = undefined;
-				socket.close();
+				closeSocketQuietly(socket);
 			}
 			window.removeEventListener("resize", handleResize);
 			window.removeEventListener("error", handler);
@@ -2182,10 +2314,7 @@ export default function BTCChart() {
 																		current.filter((i) => i !== opt.value),
 																	);
 																} else {
-																	setFavoriteIntervals([
-																		...current,
-																		opt.value,
-																	]);
+																	setFavoriteIntervals([...current, opt.value]);
 																}
 															}
 														}}

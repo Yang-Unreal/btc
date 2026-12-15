@@ -2,6 +2,7 @@ import { Title } from "@solidjs/meta";
 import { Loading } from "solid-js";
 import "./app.css";
 import Layout from "./components/Layout";
+import RouteProgress from "./components/RouteProgress";
 import { Router } from "./router";
 
 export default function App() {
@@ -10,6 +11,7 @@ export default function App() {
 			{(props) => (
 				<>
 					<Title>Directive | System</Title>
+					<RouteProgress />
 					<Layout>
 						<Loading>{props.children}</Loading>
 					</Layout>
