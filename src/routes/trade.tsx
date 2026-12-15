@@ -849,7 +849,7 @@ export default function Trade() {
 				<Show when={orderError()}>
 					<div class="directive-card p-4 border-rose-500/30">
 						<p class="label-mono text-rose-400">Order rejected</p>
-						<p class="text-rose-200 text-sm font-mono mt-1 break-words">
+						<p class="text-rose-200 text-sm font-mono mt-1 wrap-break-word">
 							{orderError()}
 						</p>
 					</div>
