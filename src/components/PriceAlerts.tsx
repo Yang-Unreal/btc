@@ -380,6 +380,18 @@ export default function PriceAlerts() {
 		}
 	};
 
+	// `setConfirmId` only schedules the DOM swap (writes are batched into the
+	// next microtask), so focus has to be moved one microtask later, once the
+	// armed buttons exist. Destructive actions never take focus on their own.
+	const focusInRow = (id: string, selector: string) => {
+		queueMicrotask(() => {
+			const row = Array.from(
+				document.querySelectorAll<HTMLElement>("[data-alert-id]"),
+			).find((element) => element.dataset.alertId === id);
+			row?.querySelector<HTMLElement>(selector)?.focus();
+		});
+	};
+
 	/** First click arms the row (no blocking dialog), second click deletes. */
 	const requestDelete = (id: string) => {
 		if (confirmId() === id) {
@@ -390,11 +402,14 @@ export default function PriceAlerts() {
 		}
 		setConfirmId(id);
 		armConfirm(() => setConfirmId(null));
+		focusInRow(id, "[data-confirm-cancel]");
 	};
 
 	const cancelDelete = () => {
+		const id = confirmId();
 		disarmConfirm();
 		setConfirmId(null);
+		if (id !== null) focusInRow(id, "[data-delete-trigger]");
 	};
 
 	const requestDeleteSelected = () => {
@@ -480,7 +495,7 @@ export default function PriceAlerts() {
 							type="button"
 							onClick={requestDeleteSelected}
 							class={[
-								"text-white text-xs font-bold px-4 py-2 rounded-xl transition-all active:scale-95",
+								"text-white text-xs font-bold px-4 py-2 rounded-xl transition-[background-color,transform] active:scale-95",
 								confirmBatch()
 									? "bg-rose-500 ring-2 ring-rose-300/40"
 									: "bg-rose-600 hover:bg-rose-500",
@@ -504,7 +519,7 @@ export default function PriceAlerts() {
 				<div class="relative shrink-0">
 					<button
 						type="button"
-						class="bg-black/40 border border-white/10 rounded-xl pl-3 pr-8 py-3 text-white text-xs font-bold focus:outline-none focus:border-indigo-500 transition-all appearance-none cursor-pointer flex items-center gap-2 min-w-[110px]"
+						class="bg-black/40 border border-white/10 rounded-xl pl-3 pr-8 py-3 text-white text-xs font-bold focus:outline-none focus:border-indigo-500 transition-colors appearance-none cursor-pointer flex items-center gap-2 min-w-[110px]"
 						onClick={() => {
 							setShowAssetDropdown(!showAssetDropdown());
 							setAssetSearchQuery("");
@@ -523,7 +538,7 @@ export default function PriceAlerts() {
 									placeholder="Search assets..."
 									value={assetSearchQuery()}
 									onInput={(e) => setAssetSearchQuery(e.currentTarget.value)}
-									class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500 transition-all"
+									class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500 transition-colors"
 								/>
 							</div>
 							<Show when={showFavorites()}>
@@ -641,13 +656,13 @@ export default function PriceAlerts() {
 						placeholder="Enter target price..."
 						value={newPrice()}
 						onInput={(e) => setNewPrice(e.currentTarget.value)}
-						class="w-full bg-black/40 border border-white/10 rounded-xl pl-8 pr-4 py-3 text-white focus:outline-none focus:border-indigo-500 transition-all font-mono"
+						class="w-full bg-black/40 border border-white/10 rounded-xl pl-8 pr-4 py-3 text-white focus:outline-none focus:border-indigo-500 transition-colors font-mono tabular-nums"
 					/>
 				</div>
 				<button
 					type="submit"
 					disabled={loading()}
-					class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold px-6 rounded-xl transition-all active:scale-95"
+					class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold px-6 rounded-xl transition-[background-color,transform] active:scale-95"
 				>
 					Add
 				</button>
@@ -669,7 +684,7 @@ export default function PriceAlerts() {
 							<div
 								data-alert-id={alert.id}
 								class={[
-									"flex items-center justify-between p-4 rounded-2xl border transition-all",
+									"flex items-center justify-between p-4 rounded-2xl border transition-colors",
 									isSelected()
 										? "bg-indigo-500/10 border-indigo-500/30"
 										: isEnabled()
@@ -696,7 +711,7 @@ export default function PriceAlerts() {
 										]}
 									/>
 									<div>
-										<div class="text-white font-bold font-mono">
+										<div class="text-white font-bold font-mono tabular-nums">
 											{alert.symbol}/USDC:{" "}
 											{formatCryptoPrice(Number(alert.targetPrice), "USD")}
 										</div>
@@ -712,7 +727,7 @@ export default function PriceAlerts() {
 										disabled={isPendingRow()}
 										onClick={() => toggleAlert(alert.id, isEnabled())}
 										class={[
-											"px-3 py-1.5 rounded-lg text-xs font-black transition-all disabled:opacity-40",
+											"px-3 py-1.5 rounded-lg text-xs font-black transition-colors disabled:opacity-40",
 											isEnabled()
 												? "bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30"
 												: "bg-zinc-800 text-slate-500 hover:bg-zinc-700",
@@ -725,7 +740,9 @@ export default function PriceAlerts() {
 										fallback={
 											<button
 												type="button"
+												data-delete-trigger
 												disabled={isPendingRow()}
+												aria-label={`Delete ${alert.symbol} alert at ${formatCryptoPrice(Number(alert.targetPrice), "USD")}`}
 												onClick={() => requestDelete(alert.id)}
 												class="p-2 text-slate-500 hover:text-rose-400 transition-colors disabled:opacity-40"
 											>
@@ -746,7 +763,18 @@ export default function PriceAlerts() {
 											</button>
 										}
 									>
-										<div class="flex items-center gap-1">
+										<div
+											role="group"
+											aria-label="Confirm delete"
+											class="flex items-center gap-1"
+											onKeyDown={(e) => {
+												if (e.key === "Escape") {
+													e.preventDefault();
+													e.stopPropagation();
+													cancelDelete();
+												}
+											}}
+										>
 											<button
 												type="button"
 												onClick={() => requestDelete(alert.id)}
@@ -756,6 +784,7 @@ export default function PriceAlerts() {
 											</button>
 											<button
 												type="button"
+												data-confirm-cancel
 												onClick={cancelDelete}
 												class="px-2 py-1.5 text-[10px] font-bold text-slate-400 hover:text-slate-200 transition-colors"
 											>
