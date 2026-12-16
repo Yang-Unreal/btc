@@ -16,7 +16,7 @@ export default function NotFound() {
 				</p>
 				<a
 					href="/"
-					class="inline-flex items-center gap-2 px-6 py-3 bg-linear-to-r from-indigo-600 to-purple-600 text-white font-bold rounded-lg hover:from-indigo-700 hover:to-purple-700 transition-all duration-200 shadow-lg"
+					class="inline-flex items-center gap-2 px-6 py-3 bg-linear-to-r from-indigo-600 to-purple-600 text-white font-bold rounded-lg hover:from-indigo-700 hover:to-purple-700 transition-opacity duration-200 shadow-lg"
 				>
 					← Return to Dashboard
 				</a>

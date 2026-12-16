@@ -22,10 +22,17 @@ export default function Home() {
 				<section>
 					<BTCChart
 						fallback={
-							<div class="directive-card h-[calc(100vh-10rem)] flex items-center justify-center bg-[#0b0e14]">
-								<span class="text-[10px] font-bold text-indigo-400 uppercase tracking-[0.3em]">
-									Initializing Chart Terminal
-								</span>
+							// The chart is client-only (it would otherwise fetch history on
+							// the server), so this reserves the exact height of the real
+							// card — header included. Without it the card grows on mount and
+							// pushes the page down, which was the last big mobile shift.
+							<div class="directive-card overflow-hidden">
+								<div class="chart-header-placeholder bg-[#05051a] sm:bg-[#151921]" />
+								<div class="chart-viewport flex items-center justify-center bg-[#0b0e14]">
+									<span class="text-[10px] font-bold text-indigo-400 uppercase tracking-[0.3em]">
+										Initializing Chart Terminal
+									</span>
+								</div>
 							</div>
 						}
 					/>

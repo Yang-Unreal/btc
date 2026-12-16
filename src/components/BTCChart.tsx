@@ -253,7 +253,10 @@ export default function BTCChart() {
 	})();
 
 	const [activeAsset, setActiveAsset] = createSignal<AssetConfig>(initialAsset);
-	const [isMobile, setIsMobile] = createSignal(false);
+	// Overlays only. The layout itself is chosen in CSS (`sm:`), but the asset and
+	// interval menus are big enough that mounting the hidden copy too would double
+	// their DOM, so the panel is still gated by the breakpoint.
+	const [isCompact, setIsCompact] = createSignal(false);
 
 	// Dropdown States
 	const [showAssetMenu, setShowAssetMenu] = createSignal(false);
@@ -358,19 +361,21 @@ export default function BTCChart() {
 		bootFavorites.length > 0 ? bootFavorites : ["4h"],
 	);
 	const [showIntervalDropdown, setShowIntervalDropdown] = createSignal(false);
-	let intervalDropdownRef: HTMLDivElement | undefined;
+	let compactIntervalRef: HTMLDivElement | undefined;
+	let wideIntervalRef: HTMLDivElement | undefined;
 
 	createEffect(
 		() => showIntervalDropdown(),
 		(open) => {
 			if (!open) return;
 			const handler = (e: MouseEvent) => {
-				if (
-					intervalDropdownRef &&
-					!intervalDropdownRef.contains(e.target as Node)
-				) {
-					setShowIntervalDropdown(false);
-				}
+				const target = e.target as Node;
+				// Both headers stay mounted, so containment is checked against
+				// both wrappers instead of one shared ref.
+				const inside =
+					(compactIntervalRef?.contains(target) ?? false) ||
+					(wideIntervalRef?.contains(target) ?? false);
+				if (!inside) setShowIntervalDropdown(false);
 			};
 			document.addEventListener("mousedown", handler);
 			return () => {
@@ -1592,9 +1597,9 @@ export default function BTCChart() {
 		};
 
 		const handleResize = () => {
-			const mobile = window.innerWidth < 640;
+			const compact = window.innerWidth < 640;
 			// Only write when the breakpoint actually flips.
-			if (mobile !== isMobile()) setIsMobile(mobile);
+			if (compact !== isCompact()) setIsCompact(compact);
 			scheduleChartResize();
 		};
 
@@ -1674,123 +1679,545 @@ export default function BTCChart() {
 
 	return (
 		<div class="directive-card overflow-hidden">
-			{/* ===== MOBILE LAYOUT (Bitget-style) ===== */}
-			<Show when={isMobile()}>
-				<div class="relative z-50 bg-[#05051a]">
-					{/* Row 1: Symbol + Price + Connection */}
-					<div class="flex items-center justify-between px-4 pt-3 pb-2">
-						<div class="flex flex-col">
-							{/* Symbol selector */}
-							<div class="relative">
-								<button
-									type="button"
-									onClick={() => setShowAssetMenu(!showAssetMenu())}
-									class="flex items-center gap-1.5 text-sm font-black text-white"
-								>
-									<span class="text-white">{activeAsset().symbol}</span>
-									<span class="text-slate-500 font-bold">/ USDC</span>
-									<IconChevronDown />
-								</button>
-								<Show when={showAssetMenu()}>
-									<div
-										class="fixed inset-0 z-40"
-										onClick={() => {
+			{/* ===== COMPACT LAYOUT (Bitget-style) =====
+			    Both headers are always rendered and picked by the `sm` breakpoint, so
+			    the first paint already matches the viewport. Swapping them from a JS
+			    `innerWidth` signal re-laid-out the whole card after hydration (the
+			    biggest mobile layout shift). */}
+			<div class="relative z-50 bg-[#05051a] sm:hidden">
+				{/* Row 1: Symbol + Price + Connection */}
+				<div class="flex items-center justify-between px-4 pt-3 pb-2">
+					<div class="flex flex-col">
+						{/* Symbol selector */}
+						<div class="relative">
+							<button
+								type="button"
+								onClick={() => setShowAssetMenu(!showAssetMenu())}
+								class="flex items-center gap-1.5 text-sm font-black text-white"
+							>
+								<span class="text-white">{activeAsset().symbol}</span>
+								<span class="text-slate-500 font-bold">/ USDC</span>
+								<IconChevronDown />
+							</button>
+							<Show when={showAssetMenu() && isCompact()}>
+								<div
+									class="fixed inset-0 z-40"
+									onClick={() => {
+										setShowAssetMenu(false);
+										setAssetSearchQuery("");
+									}}
+									onKeyDown={(e) => {
+										if (e.key === "Escape") {
 											setShowAssetMenu(false);
 											setAssetSearchQuery("");
-										}}
-										onKeyDown={(e) => {
-											if (e.key === "Escape") {
-												setShowAssetMenu(false);
-												setAssetSearchQuery("");
+										}
+									}}
+									tabindex={-1}
+									role="button"
+								/>
+								<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
+									<div class="p-2 border-b border-white/5 bg-white/2">
+										<input
+											type="text"
+											placeholder="Search pair..."
+											class="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-[10px] font-bold text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500/50 transition-colors"
+											value={assetSearchQuery()}
+											onInput={(e) =>
+												setAssetSearchQuery(e.currentTarget.value)
 											}
-										}}
-										tabindex={-1}
-										role="button"
-									/>
-									<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
-										<div class="p-2 border-b border-white/5 bg-white/2">
-											<input
-												type="text"
-												placeholder="Search pair..."
-												class="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-[10px] font-bold text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500/50 transition-colors"
-												value={assetSearchQuery()}
-												onInput={(e) =>
-													setAssetSearchQuery(e.currentTarget.value)
-												}
-												onClick={(e) => e.stopPropagation()}
-												autofocus
-											/>
-										</div>
-										<div class="max-h-80 overflow-y-auto no-scrollbar py-1">
-											<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1">
-												Spot Pairs
-											</div>
-											<For each={visibleAssets()}>
-												{(asset) => (
-													<button
-														type="button"
-														class={[
-															"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
-															activeAsset().symbol === asset.symbol
-																? "border-indigo-500 bg-white/5 text-white"
-																: "border-transparent text-slate-400",
-														]}
-														onClick={() => {
-															setActiveAsset(asset);
-															setShowAssetMenu(false);
-															setAssetSearchQuery("");
-														}}
-													>
-														<div class="flex items-center gap-2">
-															<span
-																class={
-																	activeAsset().symbol === asset.symbol
-																		? "text-white"
-																		: "text-slate-200"
-																}
-															>
-																{asset.symbol}
-															</span>
-															<span class="text-slate-500">/USDC</span>
-														</div>
-														<div
-															onClick={(e) => {
-																e.stopPropagation();
-																toggleFavorite(asset.symbol);
-															}}
-															class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
-															role="button"
-															tabindex={0}
-														>
-															<svg
-																class="w-3.5 h-3.5 text-amber-400"
-																fill="currentColor"
-																viewBox="0 0 20 20"
-															>
-																<title>Remove from favorites</title>
-																<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-															</svg>
-														</div>
-													</button>
-												)}
-											</For>
-										</div>
+											onClick={(e) => e.stopPropagation()}
+											autofocus
+										/>
 									</div>
-								</Show>
-							</div>
-							{/* Large price */}
-							<div class="text-[22px] font-mono font-black text-emerald-400 leading-tight mt-0.5">
-								{formatCryptoPrice(currentPrice(), "USD")}
-							</div>
+									<div class="max-h-80 overflow-y-auto no-scrollbar py-1">
+										<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1">
+											Spot Pairs
+										</div>
+										<For each={visibleAssets()}>
+											{(asset) => (
+												<button
+													type="button"
+													class={[
+														"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
+														activeAsset().symbol === asset.symbol
+															? "border-indigo-500 bg-white/5 text-white"
+															: "border-transparent text-slate-400",
+													]}
+													onClick={() => {
+														setActiveAsset(asset);
+														setShowAssetMenu(false);
+														setAssetSearchQuery("");
+													}}
+												>
+													<div class="flex items-center gap-2">
+														<span
+															class={
+																activeAsset().symbol === asset.symbol
+																	? "text-white"
+																	: "text-slate-200"
+															}
+														>
+															{asset.symbol}
+														</span>
+														<span class="text-slate-500">/USDC</span>
+													</div>
+													<div
+														onClick={(e) => {
+															e.stopPropagation();
+															toggleFavorite(asset.symbol);
+														}}
+														class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
+														role="button"
+														tabindex={0}
+													>
+														<svg
+															class="w-3.5 h-3.5 text-amber-400"
+															fill="currentColor"
+															viewBox="0 0 20 20"
+														>
+															<title>Remove from favorites</title>
+															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
+														</svg>
+													</div>
+												</button>
+											)}
+										</For>
+									</div>
+								</div>
+							</Show>
 						</div>
-						{/* Connection indicator */}
-						<div class="flex items-center">
-							{wsConnected() ? <IconPulse /> : <IconWifiOff />}
+						{/* Large price: tabular figures keep every digit the same width, so a
+						    tick can never reflow the row. */}
+						<div class="text-[22px] font-mono font-black text-emerald-400 leading-tight mt-0.5 tabular-nums">
+							{formatCryptoPrice(currentPrice(), "USD")}
+						</div>
+					</div>
+					{/* Connection indicator */}
+					<div class="flex items-center">
+						{wsConnected() ? <IconPulse /> : <IconWifiOff />}
+					</div>
+				</div>
+
+				{/* Row 2: Favorite intervals + dropdown with all intervals */}
+				<div class="flex items-center gap-1.5 px-4 pb-2 overflow-x-auto no-scrollbar">
+					<For each={favoriteIntervals()}>
+						{(fav) => {
+							const opt = intervals.find((i) => i.value === fav);
+							return opt ? (
+								<button
+									type="button"
+									class={[
+										"px-3 py-1.5 text-[12px] font-bold rounded-md shrink-0 transition-colors",
+										interval() === opt.value
+											? "bg-indigo-600 text-white"
+											: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
+									]}
+									onClick={() => setInterval(opt.value)}
+								>
+									{opt.label.toUpperCase()}
+								</button>
+							) : null;
+						}}
+					</For>
+					{/* Dropdown with all intervals. `ml-auto` pins it to the end of the
+						    row so favourite buttons arriving after hydration grow into
+						    free space instead of pushing it sideways (a layout shift). */}
+					<div class="relative shrink-0 ml-auto" ref={compactIntervalRef}>
+						<button
+							type="button"
+							class="flex items-center gap-1 px-3 py-1.5 text-[12px] font-bold rounded-md bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200 transition-colors"
+							onClick={() => setShowIntervalDropdown(!showIntervalDropdown())}
+						>
+							<svg
+								class="w-4 h-4"
+								fill="none"
+								viewBox="0 0 24 24"
+								stroke="currentColor"
+							>
+								<title>More options</title>
+								<path
+									stroke-linecap="round"
+									stroke-linejoin="round"
+									stroke-width="2"
+									d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
+								/>
+							</svg>
+							<svg
+								class="w-3 h-3"
+								fill="none"
+								viewBox="0 0 24 24"
+								stroke="currentColor"
+							>
+								<title>Expand dropdown</title>
+								<path
+									stroke-linecap="round"
+									stroke-linejoin="round"
+									stroke-width="2"
+									d="M19 9l-7 7-7-7"
+								/>
+							</svg>
+						</button>
+						<Show when={showIntervalDropdown() && isCompact()}>
+							<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
+								<For each={intervals}>
+									{(opt) => (
+										<div
+											class="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
+											onClick={() => {
+												setInterval(opt.value);
+												setShowIntervalDropdown(false);
+											}}
+											onKeyDown={(e) => {
+												if (e.key === "Enter" || e.key === " ") {
+													setInterval(opt.value);
+													setShowIntervalDropdown(false);
+												}
+											}}
+											role="option"
+											tabindex={0}
+										>
+											<button
+												type="button"
+												class="p-0.5"
+												onClick={(e) => {
+													e.stopPropagation();
+													const current = favoriteIntervals();
+													if (current.includes(opt.value)) {
+														setFavoriteIntervals(
+															current.filter((i) => i !== opt.value),
+														);
+													} else {
+														setFavoriteIntervals([...current, opt.value]);
+													}
+												}}
+												onKeyDown={(e) => {
+													if (e.key === "Enter" || e.key === " ") {
+														e.stopPropagation();
+														const current = favoriteIntervals();
+														if (current.includes(opt.value)) {
+															setFavoriteIntervals(
+																current.filter((i) => i !== opt.value),
+															);
+														} else {
+															setFavoriteIntervals([...current, opt.value]);
+														}
+													}
+												}}
+												aria-label={
+													favoriteIntervals().includes(opt.value)
+														? "Remove from favorites"
+														: "Add to favorites"
+												}
+											>
+												<svg
+													class={[
+														"w-3 h-3",
+														favoriteIntervals().includes(opt.value)
+															? "text-yellow-400"
+															: "text-slate-600",
+													]}
+													fill="currentColor"
+													viewBox="0 0 20 20"
+												>
+													<title>
+														{favoriteIntervals().includes(opt.value)
+															? "Remove from favorites"
+															: "Add to favorites"}
+													</title>
+													<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
+												</svg>
+											</button>
+											<span>{opt.label.toUpperCase()}</span>
+										</div>
+									)}
+								</For>
+							</div>
+						</Show>
+					</div>
+				</div>
+
+				{/* Row 3: SELECT INDICATORS button */}
+				<div class="px-4 pb-2">
+					<div class="relative">
+						<button
+							type="button"
+							onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
+							class="flex items-center gap-2 px-3 py-2 bg-white/5 rounded-md text-[11px] font-black text-slate-300 uppercase tracking-wider hover:bg-white/8 transition-colors w-full justify-center"
+						>
+							<svg
+								class="w-3.5 h-3.5"
+								fill="none"
+								viewBox="0 0 24 24"
+								stroke="currentColor"
+							>
+								<title>Indicators</title>
+								<path
+									stroke-linecap="round"
+									stroke-linejoin="round"
+									stroke-width="2"
+									d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
+								/>
+							</svg>
+							Select Indicators
+							<IconChevronDown />
+						</button>
+						<Show when={showIndicatorMenu() && isCompact()}>
+							<div
+								class="fixed inset-0 z-40"
+								onClick={() => setShowIndicatorMenu(false)}
+								onKeyDown={(e) => {
+									if (e.key === "Enter" || e.key === " ")
+										setShowIndicatorMenu(false);
+								}}
+								tabindex={-1}
+								role="button"
+							/>
+							<div class="absolute left-0 right-0 top-full mt-1 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[50vh] overflow-y-auto no-scrollbar rounded-md">
+								<For each={indicatorConfig}>
+									{(ind) => (
+										<button
+											type="button"
+											onClick={() =>
+												setIndicators((prev) => ({
+													...prev,
+													[ind.key]: !prev[ind.key],
+												}))
+											}
+											class={[
+												"w-full text-left px-4 py-2.5 text-[11px] font-black uppercase tracking-widest transition-colors flex items-center gap-3 hover:bg-white/5",
+												indicators()[ind.key]
+													? ind.textColor
+													: "text-slate-500",
+											]}
+										>
+											<div
+												class={[
+													"w-2.5 h-2.5 rounded-sm shrink-0",
+													ind.color,
+													indicators()[ind.key] ? "opacity-100" : "opacity-20",
+												]}
+											/>
+											<span class="grow">{ind.label}</span>
+											<Show when={indicators()[ind.key]}>
+												<svg
+													class="w-3.5 h-3.5 text-indigo-400"
+													fill="none"
+													viewBox="0 0 24 24"
+													stroke="currentColor"
+												>
+													<title>Active</title>
+													<path
+														stroke-linecap="round"
+														stroke-linejoin="round"
+														stroke-width="3"
+														d="M5 13l4 4L19 7"
+													/>
+												</svg>
+											</Show>
+										</button>
+									)}
+								</For>
+							</div>
+						</Show>
+					</div>
+				</div>
+			</div>
+
+			{/* ===== WIDE LAYOUT ===== */}
+			<div class="relative z-50 hidden flex-wrap items-center justify-between p-1 bg-[#151921] border-b border-white/5 sm:flex">
+				<div class="flex items-center gap-px">
+					{/* Symbol Info */}
+					<div class="relative flex items-center gap-2 px-3 py-1.5 border-r border-white/5 mr-2">
+						<button
+							type="button"
+							onClick={() => setShowAssetMenu(!showAssetMenu())}
+							class="flex items-center gap-1.5 text-xs font-black text-white hover:text-indigo-400"
+						>
+							{activeAsset().symbol}/USDC <IconChevronDown />
+						</button>
+						<Show when={showAssetMenu() && !isCompact()}>
+							<div
+								class="fixed inset-0 z-40"
+								onClick={() => {
+									setShowAssetMenu(false);
+									setAssetSearchQuery("");
+								}}
+								onKeyDown={(e) => {
+									if (e.key === "Escape") {
+										setShowAssetMenu(false);
+										setAssetSearchQuery("");
+									}
+								}}
+								tabindex={-1}
+								role="button"
+							/>
+							<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
+								<div class="p-2 border-b border-white/5 bg-white/2">
+									<input
+										type="text"
+										placeholder="Search pair..."
+										class="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-[10px] font-bold text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500/50 transition-colors"
+										value={assetSearchQuery()}
+										onInput={(e) => setAssetSearchQuery(e.currentTarget.value)}
+										onClick={(e) => e.stopPropagation()}
+										autofocus
+									/>
+								</div>
+								<div class="max-h-80 overflow-y-auto no-scrollbar py-1">
+									<Show
+										when={!assetSearchQuery() && favoriteAssetRows().length > 0}
+									>
+										<div class="px-3 py-1.5 text-[9px] font-bold text-amber-400 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
+											<svg
+												class="w-3 h-3"
+												fill="currentColor"
+												viewBox="0 0 20 20"
+											>
+												<title>Favorites</title>
+												<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
+											</svg>
+											Favorites
+										</div>
+										<For each={favoriteAssetRows()}>
+											{(asset) => (
+												<button
+													type="button"
+													class={[
+														"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
+														activeAsset().symbol === asset.symbol
+															? "border-indigo-500 bg-white/5 text-white"
+															: "border-transparent text-slate-400",
+													]}
+													onClick={() => {
+														setActiveAsset(asset);
+														setShowAssetMenu(false);
+														setAssetSearchQuery("");
+													}}
+												>
+													<div class="flex items-center gap-2">
+														<span
+															class={
+																activeAsset().symbol === asset.symbol
+																	? "text-white"
+																	: "text-slate-200"
+															}
+														>
+															{asset.symbol}
+														</span>
+														<span class="text-slate-500">/USDC</span>
+													</div>
+													<div
+														onClick={(e) => {
+															e.stopPropagation();
+															toggleFavorite(asset.symbol);
+														}}
+														class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
+														role="button"
+														tabindex={0}
+													>
+														<svg
+															class="w-3.5 h-3.5 text-amber-400"
+															fill="currentColor"
+															viewBox="0 0 20 20"
+														>
+															<title>Remove from favorites</title>
+															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
+														</svg>
+													</div>
+												</button>
+											)}
+										</For>
+									</Show>
+									<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
+										<svg
+											class="w-3 h-3"
+											fill="none"
+											viewBox="0 0 20 20"
+											stroke="currentColor"
+										>
+											<title>All assets</title>
+											<path
+												stroke-linecap="round"
+												stroke-linejoin="round"
+												stroke-width="2"
+												d="M3.055 11H5a2 2 0 012 2v1a2 2 0 002 2 2 2 0 012 2v2.945M8 3.935V5.5A2.5 2.5 0 0010.5 8h.5a2 2 0 012 2 2 2 0 104 0 2 2 0 012-2h1.064M15 20.488V18a2 2 0 012-2h3.064M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+											/>
+										</svg>
+										All Assets
+									</div>
+									<For each={visibleAssets()}>
+										{(asset) => (
+											<button
+												type="button"
+												class={[
+													"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
+													activeAsset().symbol === asset.symbol
+														? "border-indigo-500 bg-white/5 text-white"
+														: "border-transparent text-slate-400",
+												]}
+												onClick={() => {
+													setActiveAsset(asset);
+													setShowAssetMenu(false);
+													setAssetSearchQuery("");
+												}}
+											>
+												<div class="flex items-center gap-2">
+													<span
+														class={
+															activeAsset().symbol === asset.symbol
+																? "text-white"
+																: "text-slate-200"
+														}
+													>
+														{asset.symbol}
+													</span>
+													<span class="text-slate-500">/USDC</span>
+												</div>
+												<div class="flex items-center gap-1">
+													<span class="font-mono text-[9px] opacity-40 shrink-0 uppercase">
+														{asset.name}
+													</span>
+													<div
+														onClick={(e) => {
+															e.stopPropagation();
+															toggleFavorite(asset.symbol);
+														}}
+														class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
+														role="button"
+														tabindex={0}
+													>
+														<svg
+															class={[
+																"w-3.5 h-3.5",
+																getFavoriteAssets().includes(asset.symbol)
+																	? "text-amber-400"
+																	: "text-slate-600 hover:text-slate-400",
+															]}
+															fill="currentColor"
+															viewBox="0 0 20 20"
+														>
+															<title>
+																{getFavoriteAssets().includes(asset.symbol)
+																	? "Remove from favorites"
+																	: "Add to favorites"}
+															</title>
+															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
+														</svg>
+													</div>
+												</div>
+											</button>
+										)}
+									</For>
+								</div>
+							</div>
+						</Show>
+						<div class="text-[14px] font-mono font-bold text-emerald-500 ml-2 min-w-[6.5rem] tabular-nums">
+							{formatCryptoPrice(currentPrice(), "USD")}
 						</div>
 					</div>
 
-					{/* Row 2: Favorite intervals + dropdown with all intervals */}
-					<div class="flex items-center gap-1.5 px-4 pb-2 overflow-x-auto no-scrollbar">
+					{/* Time Intervals - favorites shown directly + dropdown */}
+					<div class="flex items-center gap-1 mr-4">
 						<For each={favoriteIntervals()}>
 							{(fav) => {
 								const opt = intervals.find((i) => i.value === fav);
@@ -1798,7 +2225,7 @@ export default function BTCChart() {
 									<button
 										type="button"
 										class={[
-											"px-3 py-1.5 text-[12px] font-bold rounded-md shrink-0 transition-all",
+											"px-2 py-1 text-[11px] font-bold rounded-md transition-colors",
 											interval() === opt.value
 												? "bg-indigo-600 text-white"
 												: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
@@ -1811,10 +2238,10 @@ export default function BTCChart() {
 							}}
 						</For>
 						{/* Dropdown with all intervals */}
-						<div class="relative shrink-0" ref={intervalDropdownRef}>
+						<div class="relative" ref={wideIntervalRef}>
 							<button
 								type="button"
-								class="flex items-center gap-1 px-3 py-1.5 text-[12px] font-bold rounded-md bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200 transition-all"
+								class="p-1 text-slate-500 hover:text-white"
 								onClick={() => setShowIntervalDropdown(!showIntervalDropdown())}
 							>
 								<svg
@@ -1831,27 +2258,13 @@ export default function BTCChart() {
 										d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
 									/>
 								</svg>
-								<svg
-									class="w-3 h-3"
-									fill="none"
-									viewBox="0 0 24 24"
-									stroke="currentColor"
-								>
-									<title>Expand dropdown</title>
-									<path
-										stroke-linecap="round"
-										stroke-linejoin="round"
-										stroke-width="2"
-										d="M19 9l-7 7-7-7"
-									/>
-								</svg>
 							</button>
-							<Show when={showIntervalDropdown()}>
+							<Show when={showIntervalDropdown() && !isCompact()}>
 								<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
 									<For each={intervals}>
 										{(opt) => (
 											<div
-												class="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
+												class="w-full flex items-center gap-2 px-3 py-2 text-[11px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
 												onClick={() => {
 													setInterval(opt.value);
 													setShowIntervalDropdown(false);
@@ -1925,500 +2338,85 @@ export default function BTCChart() {
 						</div>
 					</div>
 
-					{/* Row 3: SELECT INDICATORS button */}
-					<div class="px-4 pb-2">
-						<div class="relative">
-							<button
-								type="button"
-								onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
-								class="flex items-center gap-2 px-3 py-2 bg-white/5 rounded-md text-[11px] font-black text-slate-300 uppercase tracking-wider hover:bg-white/8 transition-colors w-full justify-center"
+					<div class="relative">
+						<button
+							type="button"
+							onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
+							class="p-1.5 text-slate-400 hover:text-white"
+						>
+							<svg
+								class="w-4 h-4"
+								fill="none"
+								viewBox="0 0 24 24"
+								stroke="currentColor"
 							>
-								<svg
-									class="w-3.5 h-3.5"
-									fill="none"
-									viewBox="0 0 24 24"
-									stroke="currentColor"
-								>
-									<title>Indicators</title>
-									<path
-										stroke-linecap="round"
-										stroke-linejoin="round"
-										stroke-width="2"
-										d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
-									/>
-								</svg>
-								Select Indicators
-								<IconChevronDown />
-							</button>
-							<Show when={showIndicatorMenu()}>
-								<div
-									class="fixed inset-0 z-40"
-									onClick={() => setShowIndicatorMenu(false)}
-									onKeyDown={(e) => {
-										if (e.key === "Enter" || e.key === " ")
-											setShowIndicatorMenu(false);
-									}}
-									tabindex={-1}
-									role="button"
+								<title>Indicators</title>
+								<path
+									stroke-linecap="round"
+									stroke-linejoin="round"
+									stroke-width="2"
+									d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
 								/>
-								<div class="absolute left-0 right-0 top-full mt-1 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[50vh] overflow-y-auto no-scrollbar rounded-md">
-									<For each={indicatorConfig}>
-										{(ind) => (
-											<button
-												type="button"
-												onClick={() =>
-													setIndicators((prev) => ({
-														...prev,
-														[ind.key]: !prev[ind.key],
-													}))
-												}
-												class={[
-													"w-full text-left px-4 py-2.5 text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-3 hover:bg-white/5",
-													indicators()[ind.key]
-														? ind.textColor
-														: "text-slate-500",
-												]}
-											>
-												<div
-													class={[
-														"w-2.5 h-2.5 rounded-sm shrink-0",
-														ind.color,
-														indicators()[ind.key]
-															? "opacity-100"
-															: "opacity-20",
-													]}
-												/>
-												<span class="grow">{ind.label}</span>
-												<Show when={indicators()[ind.key]}>
-													<svg
-														class="w-3.5 h-3.5 text-indigo-400"
-														fill="none"
-														viewBox="0 0 24 24"
-														stroke="currentColor"
-													>
-														<title>Active</title>
-														<path
-															stroke-linecap="round"
-															stroke-linejoin="round"
-															stroke-width="3"
-															d="M5 13l4 4L19 7"
-														/>
-													</svg>
-												</Show>
-											</button>
-										)}
-									</For>
-								</div>
-							</Show>
-						</div>
-					</div>
-				</div>
-			</Show>
-
-			{/* ===== DESKTOP LAYOUT ===== */}
-			<Show when={!isMobile()}>
-				<div class="relative z-50 flex flex-wrap items-center justify-between p-1 bg-[#151921] border-b border-white/5">
-					<div class="flex items-center gap-px">
-						{/* Symbol Info */}
-						<div class="relative flex items-center gap-2 px-3 py-1.5 border-r border-white/5 mr-2">
-							<button
-								type="button"
-								onClick={() => setShowAssetMenu(!showAssetMenu())}
-								class="flex items-center gap-1.5 text-xs font-black text-white hover:text-indigo-400"
-							>
-								{activeAsset().symbol}/USDC <IconChevronDown />
-							</button>
-							<Show when={showAssetMenu()}>
-								<div
-									class="fixed inset-0 z-40"
-									onClick={() => {
-										setShowAssetMenu(false);
-										setAssetSearchQuery("");
-									}}
-									onKeyDown={(e) => {
-										if (e.key === "Escape") {
-											setShowAssetMenu(false);
-											setAssetSearchQuery("");
-										}
-									}}
-									tabindex={-1}
-									role="button"
-								/>
-								<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
-									<div class="p-2 border-b border-white/5 bg-white/2">
-										<input
-											type="text"
-											placeholder="Search pair..."
-											class="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-[10px] font-bold text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500/50 transition-colors"
-											value={assetSearchQuery()}
-											onInput={(e) =>
-												setAssetSearchQuery(e.currentTarget.value)
-											}
-											onClick={(e) => e.stopPropagation()}
-											autofocus
-										/>
-									</div>
-									<div class="max-h-80 overflow-y-auto no-scrollbar py-1">
-										<Show
-											when={
-												!assetSearchQuery() && favoriteAssetRows().length > 0
-											}
-										>
-											<div class="px-3 py-1.5 text-[9px] font-bold text-amber-400 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
-												<svg
-													class="w-3 h-3"
-													fill="currentColor"
-													viewBox="0 0 20 20"
-												>
-													<title>Favorites</title>
-													<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-												</svg>
-												Favorites
-											</div>
-											<For each={favoriteAssetRows()}>
-												{(asset) => (
-													<button
-														type="button"
-														class={[
-															"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
-															activeAsset().symbol === asset.symbol
-																? "border-indigo-500 bg-white/5 text-white"
-																: "border-transparent text-slate-400",
-														]}
-														onClick={() => {
-															setActiveAsset(asset);
-															setShowAssetMenu(false);
-															setAssetSearchQuery("");
-														}}
-													>
-														<div class="flex items-center gap-2">
-															<span
-																class={
-																	activeAsset().symbol === asset.symbol
-																		? "text-white"
-																		: "text-slate-200"
-																}
-															>
-																{asset.symbol}
-															</span>
-															<span class="text-slate-500">/USDC</span>
-														</div>
-														<div
-															onClick={(e) => {
-																e.stopPropagation();
-																toggleFavorite(asset.symbol);
-															}}
-															class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
-															role="button"
-															tabindex={0}
-														>
-															<svg
-																class="w-3.5 h-3.5 text-amber-400"
-																fill="currentColor"
-																viewBox="0 0 20 20"
-															>
-																<title>Remove from favorites</title>
-																<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-															</svg>
-														</div>
-													</button>
-												)}
-											</For>
-										</Show>
-										<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
-											<svg
-												class="w-3 h-3"
-												fill="none"
-												viewBox="0 0 20 20"
-												stroke="currentColor"
-											>
-												<title>All assets</title>
-												<path
-													stroke-linecap="round"
-													stroke-linejoin="round"
-													stroke-width="2"
-													d="M3.055 11H5a2 2 0 012 2v1a2 2 0 002 2 2 2 0 012 2v2.945M8 3.935V5.5A2.5 2.5 0 0010.5 8h.5a2 2 0 012 2 2 2 0 104 0 2 2 0 012-2h1.064M15 20.488V18a2 2 0 012-2h3.064M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-												/>
-											</svg>
-											All Assets
-										</div>
-										<For each={visibleAssets()}>
-											{(asset) => (
-												<button
-													type="button"
-													class={[
-														"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
-														activeAsset().symbol === asset.symbol
-															? "border-indigo-500 bg-white/5 text-white"
-															: "border-transparent text-slate-400",
-													]}
-													onClick={() => {
-														setActiveAsset(asset);
-														setShowAssetMenu(false);
-														setAssetSearchQuery("");
-													}}
-												>
-													<div class="flex items-center gap-2">
-														<span
-															class={
-																activeAsset().symbol === asset.symbol
-																	? "text-white"
-																	: "text-slate-200"
-															}
-														>
-															{asset.symbol}
-														</span>
-														<span class="text-slate-500">/USDC</span>
-													</div>
-													<div class="flex items-center gap-1">
-														<span class="font-mono text-[9px] opacity-40 shrink-0 uppercase">
-															{asset.name}
-														</span>
-														<div
-															onClick={(e) => {
-																e.stopPropagation();
-																toggleFavorite(asset.symbol);
-															}}
-															class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
-															role="button"
-															tabindex={0}
-														>
-															<svg
-																class={[
-																	"w-3.5 h-3.5",
-																	getFavoriteAssets().includes(asset.symbol)
-																		? "text-amber-400"
-																		: "text-slate-600 hover:text-slate-400",
-																]}
-																fill="currentColor"
-																viewBox="0 0 20 20"
-															>
-																<title>
-																	{getFavoriteAssets().includes(asset.symbol)
-																		? "Remove from favorites"
-																		: "Add to favorites"}
-																</title>
-																<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-															</svg>
-														</div>
-													</div>
-												</button>
-											)}
-										</For>
-									</div>
-								</div>
-							</Show>
-							<div class="text-[14px] font-mono font-bold text-emerald-500 ml-2">
-								{formatCryptoPrice(currentPrice(), "USD")}
-							</div>
-						</div>
-
-						{/* Time Intervals - favorites shown directly + dropdown */}
-						<div class="flex items-center gap-1 mr-4">
-							<For each={favoriteIntervals()}>
-								{(fav) => {
-									const opt = intervals.find((i) => i.value === fav);
-									return opt ? (
+							</svg>
+						</button>
+						<Show when={showIndicatorMenu() && !isCompact()}>
+							<div
+								class="fixed inset-0 z-40"
+								onClick={() => setShowIndicatorMenu(false)}
+								onKeyDown={(e) => {
+									if (e.key === "Enter" || e.key === " ")
+										setShowIndicatorMenu(false);
+								}}
+								tabindex={-1}
+								role="button"
+							/>
+							<div class="absolute left-0 top-full mt-1 w-56 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[70vh] overflow-y-auto no-scrollbar">
+								<For each={indicatorConfig}>
+									{(ind) => (
 										<button
 											type="button"
+											onClick={() =>
+												setIndicators((prev) => ({
+													...prev,
+													[ind.key]: !prev[ind.key],
+												}))
+											}
 											class={[
-												"px-2 py-1 text-[11px] font-bold rounded-md transition-all",
-												interval() === opt.value
-													? "bg-indigo-600 text-white"
-													: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
+												"w-full text-left px-3 py-2 text-[10px] font-black uppercase tracking-widest transition-colors flex items-center gap-3 hover:bg-white/5",
+												indicators()[ind.key]
+													? ind.textColor
+													: "text-slate-500",
 											]}
-											onClick={() => setInterval(opt.value)}
 										>
-											{opt.label.toUpperCase()}
-										</button>
-									) : null;
-								}}
-							</For>
-							{/* Dropdown with all intervals */}
-							<div class="relative" ref={intervalDropdownRef}>
-								<button
-									type="button"
-									class="p-1 text-slate-500 hover:text-white"
-									onClick={() =>
-										setShowIntervalDropdown(!showIntervalDropdown())
-									}
-								>
-									<svg
-										class="w-4 h-4"
-										fill="none"
-										viewBox="0 0 24 24"
-										stroke="currentColor"
-									>
-										<title>More options</title>
-										<path
-											stroke-linecap="round"
-											stroke-linejoin="round"
-											stroke-width="2"
-											d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
-										/>
-									</svg>
-								</button>
-								<Show when={showIntervalDropdown()}>
-									<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
-										<For each={intervals}>
-											{(opt) => (
-												<div
-													class="w-full flex items-center gap-2 px-3 py-2 text-[11px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
-													onClick={() => {
-														setInterval(opt.value);
-														setShowIntervalDropdown(false);
-													}}
-													onKeyDown={(e) => {
-														if (e.key === "Enter" || e.key === " ") {
-															setInterval(opt.value);
-															setShowIntervalDropdown(false);
-														}
-													}}
-													role="option"
-													tabindex={0}
-												>
-													<button
-														type="button"
-														class="p-0.5"
-														onClick={(e) => {
-															e.stopPropagation();
-															const current = favoriteIntervals();
-															if (current.includes(opt.value)) {
-																setFavoriteIntervals(
-																	current.filter((i) => i !== opt.value),
-																);
-															} else {
-																setFavoriteIntervals([...current, opt.value]);
-															}
-														}}
-														onKeyDown={(e) => {
-															if (e.key === "Enter" || e.key === " ") {
-																e.stopPropagation();
-																const current = favoriteIntervals();
-																if (current.includes(opt.value)) {
-																	setFavoriteIntervals(
-																		current.filter((i) => i !== opt.value),
-																	);
-																} else {
-																	setFavoriteIntervals([...current, opt.value]);
-																}
-															}
-														}}
-														aria-label={
-															favoriteIntervals().includes(opt.value)
-																? "Remove from favorites"
-																: "Add to favorites"
-														}
-													>
-														<svg
-															class={[
-																"w-3 h-3",
-																favoriteIntervals().includes(opt.value)
-																	? "text-yellow-400"
-																	: "text-slate-600",
-															]}
-															fill="currentColor"
-															viewBox="0 0 20 20"
-														>
-															<title>
-																{favoriteIntervals().includes(opt.value)
-																	? "Remove from favorites"
-																	: "Add to favorites"}
-															</title>
-															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
-														</svg>
-													</button>
-													<span>{opt.label.toUpperCase()}</span>
-												</div>
-											)}
-										</For>
-									</div>
-								</Show>
-							</div>
-						</div>
-
-						<div class="relative">
-							<button
-								type="button"
-								onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
-								class="p-1.5 text-slate-400 hover:text-white"
-							>
-								<svg
-									class="w-4 h-4"
-									fill="none"
-									viewBox="0 0 24 24"
-									stroke="currentColor"
-								>
-									<title>Indicators</title>
-									<path
-										stroke-linecap="round"
-										stroke-linejoin="round"
-										stroke-width="2"
-										d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
-									/>
-								</svg>
-							</button>
-							<Show when={showIndicatorMenu()}>
-								<div
-									class="fixed inset-0 z-40"
-									onClick={() => setShowIndicatorMenu(false)}
-									onKeyDown={(e) => {
-										if (e.key === "Enter" || e.key === " ")
-											setShowIndicatorMenu(false);
-									}}
-									tabindex={-1}
-									role="button"
-								/>
-								<div class="absolute left-0 top-full mt-1 w-56 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[70vh] overflow-y-auto no-scrollbar">
-									<For each={indicatorConfig}>
-										{(ind) => (
-											<button
-												type="button"
-												onClick={() =>
-													setIndicators((prev) => ({
-														...prev,
-														[ind.key]: !prev[ind.key],
-													}))
-												}
+											<div
 												class={[
-													"w-full text-left px-3 py-2 text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-3 hover:bg-white/5",
-													indicators()[ind.key]
-														? ind.textColor
-														: "text-slate-500",
+													"w-2 h-2 shrink-0",
+													ind.color,
+													indicators()[ind.key] ? "opacity-100" : "opacity-20",
 												]}
-											>
-												<div
-													class={[
-														"w-2 h-2 shrink-0",
-														ind.color,
-														indicators()[ind.key]
-															? "opacity-100"
-															: "opacity-20",
-													]}
-												/>
-												<span class="grow">{ind.label}</span>
-												<Show when={indicators()[ind.key]}>
-													<div class="w-1 h-1 bg-indigo-500 rounded-full" />
-												</Show>
-											</button>
-										)}
-									</For>
-								</div>
-							</Show>
-						</div>
-					</div>
-
-					<div class="flex items-center gap-2">
-						<div class="flex items-center gap-2 px-2 border-l border-white/5">
-							<div class="flex items-center">
-								{wsConnected() ? <IconPulse /> : <IconWifiOff />}
+											/>
+											<span class="grow">{ind.label}</span>
+											<Show when={indicators()[ind.key]}>
+												<div class="w-1 h-1 bg-indigo-500 rounded-full" />
+											</Show>
+										</button>
+									)}
+								</For>
 							</div>
+						</Show>
+					</div>
+				</div>
+
+				<div class="flex items-center gap-2">
+					<div class="flex items-center gap-2 px-2 border-l border-white/5">
+						<div class="flex items-center">
+							{wsConnected() ? <IconPulse /> : <IconWifiOff />}
 						</div>
 					</div>
 				</div>
-			</Show>
+			</div>
 
-			<div class="relative w-full h-[calc(100vh-10rem)] group cursor-crosshair touch-action-none bg-[#0b0e14]">
+			<div class="chart-viewport relative w-full group cursor-crosshair touch-action-none bg-[#0b0e14]">
 				{/* Chart Canvas container stays mounted across interval/asset switches */}
 				<div ref={chartContainer} class="w-full h-full opacity-90" />
 
@@ -2464,99 +2462,80 @@ export default function BTCChart() {
 				</Show>
 
 				{/* Bitget-style Legend Overlay */}
-				<div class="absolute top-1 left-2 z-30 pointer-events-none flex flex-col gap-0.5 select-none transition-all duration-200 overflow-hidden max-w-[calc(100%-20px)]">
+				<div class="absolute top-1 left-2 z-30 pointer-events-none flex flex-col gap-0.5 select-none overflow-hidden max-w-[calc(100%-20px)]">
 					<Show when={legendData()}>
 						{(t) => (
 							<>
-								<Show when={isMobile()}>
-									<div class="text-[10px] font-bold leading-relaxed">
-										<div class="text-slate-300">
-											{activeAsset().symbol}/USDC perpetual last price ·
-											Hyperliquid · {interval().toUpperCase()}
-										</div>
-										{(() => {
-											const data = legendData();
-											const hasHoverData =
-												data?.closeRaw !== undefined && data?.closeRaw !== 0;
-											const closePrice = hasHoverData
-												? (data?.closeRaw ?? 0)
-												: (data?.closeRaw ?? data?.openRaw ?? 0);
-											const openVal = data?.openRaw ?? 0;
-											const liveChange = closePrice - openVal;
-											const liveChangePct =
-												openVal > 0 ? (liveChange / openVal) * 100 : 0;
-											const liveColor =
-												liveChange >= 0 ? "text-emerald-500" : "text-rose-500";
-											const closePriceStr = formatCryptoPrice(
-												closePrice,
-												"USD",
-											);
-											const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
-											const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
-											return (
-												<div class="flex items-center gap-1">
-													<span class={liveColor}>{closePriceStr}</span>
-													<span class={liveColor}>{liveChangeStr}</span>
-													<span class={liveColor}>({liveChangePctStr})</span>
-												</div>
-											);
-										})()}
+								<div class="text-[10px] font-bold leading-relaxed tabular-nums sm:hidden">
+									<div class="text-slate-300">
+										{activeAsset().symbol}/USDC perpetual last price ·
+										Hyperliquid · {interval().toUpperCase()}
 									</div>
-								</Show>
-								<Show when={!isMobile()}>
-									<div class="bg-black/20 p-1.5 py-1 rounded w-fit flex flex-wrap items-center gap-x-2 text-[11px] leading-tight font-bold whitespace-nowrap">
-										<span class="text-slate-200">
-											{activeAsset().symbol}/USDC · {interval().toUpperCase()} ·
-											Hyperliquid
-										</span>
-										{(() => {
-											const data = legendData();
-											const hasHoverData =
-												data?.closeRaw !== undefined && data?.closeRaw !== 0;
-											const closePrice = hasHoverData
-												? (data?.closeRaw ?? 0)
-												: (data?.closeRaw ?? data?.openRaw ?? 0);
-											const openVal = data?.openRaw ?? 0;
-											const liveChange = closePrice - openVal;
-											const liveChangePct =
-												openVal > 0 ? (liveChange / openVal) * 100 : 0;
-											const liveColor =
-												liveChange >= 0 ? "text-emerald-500" : "text-rose-500";
-											const closePriceStr = formatCryptoPrice(
-												closePrice,
-												"USD",
-											);
-											const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
-											const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
-											return (
-												<div class="flex items-center gap-1.5 ml-1 scale-90 origin-left">
-													<span class="text-slate-500 font-medium">O</span>
-													<span class={t().changeColor}>{t().open}</span>
-													<span class="text-slate-500 font-medium ml-1">H</span>
-													<span class={t().changeColor}>{t().high}</span>
-													<span class="text-slate-500 font-medium ml-1">L</span>
-													<span class={t().changeColor}>{t().low}</span>
-													<span class="text-slate-500 font-medium ml-1">C</span>
-													<span class={liveColor}>{closePriceStr}</span>
-													<span class={[liveColor, "ml-1"]}>
-														{liveChangeStr}
-													</span>
-													<span class={liveColor}>({liveChangePctStr})</span>
-												</div>
-											);
-										})()}
-									</div>
-								</Show>
+									{(() => {
+										const data = legendData();
+										const hasHoverData =
+											data?.closeRaw !== undefined && data?.closeRaw !== 0;
+										const closePrice = hasHoverData
+											? (data?.closeRaw ?? 0)
+											: (data?.closeRaw ?? data?.openRaw ?? 0);
+										const openVal = data?.openRaw ?? 0;
+										const liveChange = closePrice - openVal;
+										const liveChangePct =
+											openVal > 0 ? (liveChange / openVal) * 100 : 0;
+										const liveColor =
+											liveChange >= 0 ? "text-emerald-500" : "text-rose-500";
+										const closePriceStr = formatCryptoPrice(closePrice, "USD");
+										const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
+										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
+										return (
+											<div class="flex items-center gap-1">
+												<span class={liveColor}>{closePriceStr}</span>
+												<span class={liveColor}>{liveChangeStr}</span>
+												<span class={liveColor}>({liveChangePctStr})</span>
+											</div>
+										);
+									})()}
+								</div>
+								<div class="bg-black/20 p-1.5 py-1 rounded w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-bold whitespace-nowrap tabular-nums sm:flex">
+									<span class="text-slate-200">
+										{activeAsset().symbol}/USDC · {interval().toUpperCase()} ·
+										Hyperliquid
+									</span>
+									{(() => {
+										const data = legendData();
+										const hasHoverData =
+											data?.closeRaw !== undefined && data?.closeRaw !== 0;
+										const closePrice = hasHoverData
+											? (data?.closeRaw ?? 0)
+											: (data?.closeRaw ?? data?.openRaw ?? 0);
+										const openVal = data?.openRaw ?? 0;
+										const liveChange = closePrice - openVal;
+										const liveChangePct =
+											openVal > 0 ? (liveChange / openVal) * 100 : 0;
+										const liveColor =
+											liveChange >= 0 ? "text-emerald-500" : "text-rose-500";
+										const closePriceStr = formatCryptoPrice(closePrice, "USD");
+										const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
+										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
+										return (
+											<div class="flex items-center gap-1.5 ml-1 scale-90 origin-left">
+												<span class="text-slate-500 font-medium">O</span>
+												<span class={t().changeColor}>{t().open}</span>
+												<span class="text-slate-500 font-medium ml-1">H</span>
+												<span class={t().changeColor}>{t().high}</span>
+												<span class="text-slate-500 font-medium ml-1">L</span>
+												<span class={t().changeColor}>{t().low}</span>
+												<span class="text-slate-500 font-medium ml-1">C</span>
+												<span class={liveColor}>{closePriceStr}</span>
+												<span class={[liveColor, "ml-1"]}>{liveChangeStr}</span>
+												<span class={liveColor}>({liveChangePctStr})</span>
+											</div>
+										);
+									})()}
+								</div>
 
 								<Show when={Object.values(indicators()).some((v) => v)}>
-									<div
-										class={[
-											"bg-black/20 p-1.5 rounded w-fit",
-											isMobile()
-												? "flex flex-col gap-0.5"
-												: "flex flex-wrap gap-x-3 gap-y-px",
-										]}
-									>
+									<div class="bg-black/20 p-1.5 rounded w-fit flex flex-col gap-0.5 tabular-nums sm:flex-row sm:flex-wrap sm:gap-x-3 sm:gap-y-px">
 										<Show when={indicators().tdSeq && t().tdLabel}>
 											<div class="flex items-center gap-1.5 text-[10px] leading-none font-bold opacity-90">
 												<span class="text-emerald-500">TD Sequential</span>

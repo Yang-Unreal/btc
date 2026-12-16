@@ -34,12 +34,24 @@ body {
 	-webkit-font-smoothing: antialiased;
 	-moz-osx-font-smoothing: grayscale;
 	min-height: 100vh;
+	/* Every number in this terminal ticks: tabular figures keep every digit the
+	   same width so a price change never reflows the row it lives in. */
+	font-variant-numeric: tabular-nums;
 
 	/* Subtle pattern */
 	background-image:
 		linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
 		linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
 	background-size: 32px 32px;
+}
+
+/* `dvh` follows the mobile URL bar as it hides and shows; the `vh` values above
+   and below stay as the fallback. Kept in @supports blocks so each height is
+   declared once instead of duplicated. */
+@supports (height: 100dvh) {
+	body {
+		min-height: 100dvh;
+	}
 }
 
 /* Card Styling - Removing noisy borders if not hovered */
@@ -53,6 +65,33 @@ body {
 }
 .directive-card:hover {
 	border-color: var(--color-border-strong);
+}
+
+/* Chart viewport: `dvh` tracks the mobile URL bar, `vh` stays as the fallback
+   for browsers without it. Used by both the chart and its skeleton so the swap
+   keeps the same height. */
+.chart-viewport {
+	height: calc(100vh - 10rem);
+}
+
+@supports (height: 100dvh) {
+	.chart-viewport {
+		height: calc(100dvh - 10rem);
+	}
+}
+
+/* The chart card renders its own toolbar, but the card itself is client-only,
+   so the placeholder has to reserve the toolbar's height too. Measured from the
+   real header (compact: three rows, 148px; from `sm` up: one 42px row). Keep in
+   sync with BTCChart's header rows. */
+.chart-header-placeholder {
+	height: 148px;
+}
+
+@media (min-width: 40rem) {
+	.chart-header-placeholder {
+		height: 42px;
+	}
 }
 
 /* Typography Utilities */
@@ -156,7 +195,26 @@ body {
 	}
 }
 
+/* Motion budget: transitions are scoped to the properties that actually change
+   (colour, transform, opacity) so the compositor does the work. Users who ask
+   for less motion get none of it; the progress bar degrades to a hairline.
+
+   These rules are unlayered, so they already win over Tailwind's `@layer
+   utilities` without `!important`. The two selectors carrying transitions of
+   their own are listed so they are covered at equal specificity as well. */
 @media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after,
+	.directive-card,
+	.route-progress {
+		animation-duration: 1ms;
+		animation-iteration-count: 1;
+		transition-duration: 1ms;
+		transition-delay: 0ms;
+		scroll-behavior: auto;
+	}
+
 	.route-progress::after {
 		animation: none;
 		width: 100%;
