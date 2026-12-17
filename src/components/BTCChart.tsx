@@ -2,14 +2,12 @@ import {
 	type CandlestickData,
 	CandlestickSeries,
 	createChart,
-	createSeriesMarkers,
 	type HistogramData,
 	HistogramSeries,
 	type IChartApi,
 	type ISeriesApi,
 	LineSeries,
 	type MouseEventParams,
-	type SeriesMarker,
 	type UTCTimestamp,
 } from "lightweight-charts";
 import {
@@ -26,6 +24,14 @@ import {
 } from "solid-js";
 import { HL_INTERVAL_MAP, SUPPORTED_ASSETS } from "../lib/constants";
 import { formatCryptoPrice } from "../lib/format";
+import {
+	applySRChannelColors,
+	computeSRChannelLevels,
+	DEFAULT_SR_CHANNEL_OPTIONS,
+	reclassifySRChannels,
+	type SRChannel,
+} from "../lib/indicators/sr-channel";
+import { SRChannelPrimitive } from "../lib/indicators/sr-channel-primitive";
 import {
 	getSettings,
 	primeSettings,
@@ -47,9 +53,6 @@ interface TooltipData {
 	close: string;
 	volume: string;
 	changeColor: string;
-	tdLabel?: string;
-	tdColor?: string;
-	tdDescription?: string;
 	snapY: number;
 	currencySymbol: string;
 	changeVal?: string;
@@ -60,16 +63,21 @@ interface TooltipData {
 	closeRaw?: number;
 }
 
-interface TDState {
-	label: string;
-	type: "buy" | "sell";
-	stage: "setup" | "countdown";
-	description: string;
-}
+const INDICATOR_KEYS = ["volume", "srChannel"] as const;
 
-interface ISeriesMarkersPrimitive {
-	setMarkers(markers: SeriesMarker<UTCTimestamp>[]): void;
-}
+const normalizeIndicators = (raw: unknown): Record<string, boolean> => {
+	const source =
+		raw && typeof raw === "object" && !Array.isArray(raw)
+			? (raw as Record<string, unknown>)
+			: {};
+	const next: Record<string, boolean> = { volume: true, srChannel: false };
+	for (const key of INDICATOR_KEYS) {
+		if (typeof source[key] === "boolean") next[key] = source[key];
+	}
+	// Ignore stale keys from older snapshots so legacy settings hydrate cleanly
+	// with the current indicator defaults.
+	return next;
+};
 
 /** Every interval this chart can load, shared by the dropdown and validation. */
 const intervals: { label: string; value: Interval }[] = [
@@ -186,7 +194,10 @@ export default function BTCChart() {
 	let chart: IChartApi | undefined;
 	let candlestickSeries: ISeriesApi<"Candlestick"> | undefined;
 	let volumeSeries: ISeriesApi<"Histogram"> | undefined;
-	let markersPrimitive: ISeriesMarkersPrimitive | undefined;
+	let srChannelPrimitive: SRChannelPrimitive | undefined;
+	let srChannels: SRChannel[] = [];
+	let srStructureKey = "";
+	let srAttached = false;
 
 	let ws: WebSocket | undefined;
 	let wsPingInterval: number | undefined;
@@ -344,9 +355,7 @@ export default function BTCChart() {
 	const [chartReady, setChartReady] = createSignal(false);
 
 	const [indicators, setIndicators] = createSignal<Record<string, boolean>>(
-		bootSettings?.indicators && typeof bootSettings.indicators === "object"
-			? { tdSeq: false, volume: true, ...bootSettings.indicators }
-			: { tdSeq: false, volume: true },
+		normalizeIndicators(bootSettings?.indicators),
 	);
 
 	// Track initial settings load to prevent layout shift
@@ -396,11 +405,11 @@ export default function BTCChart() {
 				]);
 
 				if (settingsData.indicators) {
-					setIndicators({
-						tdSeq: false,
-						volume: true,
-						...settingsData.indicators,
-					});
+					const normalized = normalizeIndicators(settingsData.indicators);
+					setIndicators(normalized);
+					// Drop stale keys from older snapshots while keeping the boot
+					// snapshot in sync with the normalized indicator state.
+					primeSettings({ indicators: normalized });
 				}
 				if (settingsData.activeAsset) {
 					const asset = SUPPORTED_ASSETS.find(
@@ -540,10 +549,7 @@ export default function BTCChart() {
 		},
 	);
 
-	const [tdMap, setTdMap] = createSignal<Map<number, TDState>>(new Map());
 	const [legendData, setLegendData] = createSignal<TooltipData | null>(null);
-	let hasTdState = false;
-	let lastMarkersSignature = "";
 
 	const indicatorConfig = [
 		{
@@ -554,11 +560,11 @@ export default function BTCChart() {
 			borderColor: "border-teal-500/20",
 		},
 		{
-			key: "tdSeq",
-			label: "TD Sequential",
-			color: "bg-emerald-600",
-			textColor: "text-emerald-600",
-			borderColor: "border-emerald-600",
+			key: "srChannel",
+			label: "SR Channel",
+			color: "bg-sky-500/70",
+			textColor: "text-sky-400",
+			borderColor: "border-sky-500/20",
 		},
 	];
 
@@ -604,169 +610,95 @@ export default function BTCChart() {
 		return now >= (candleTime + intervalSeconds) * 1000;
 	};
 
-	const getStableChartData = (data: BTCData[]) => {
-		if (data.length < 2) return data;
-
+	/**
+	 * Number of bars that are closed at the end of `data`. Pivots only depend on
+	 * closed candles, so realtime ticks on the current candle never trigger a
+	 * full SR channel rescan.
+	 */
+	const getStableCount = (data: BTCData[]) => {
+		if (data.length < 2) return data.length;
 		const lastTime = data[data.length - 1].time as number;
-		if (
-			isCandleClosed(
-				lastTime,
-				untrack(() => interval()),
-			)
+		return isCandleClosed(
+			lastTime,
+			untrack(() => interval()),
 		)
-			return data;
-		return data.slice(0, -1);
+			? data.length
+			: data.length - 1;
 	};
 
-	const calculateTDMarkers = (data: BTCData[]) => {
-		if (data.length < 5) {
-			return [];
-		}
-		const markers: SeriesMarker<UTCTimestamp>[] = [];
-		const tempMap = new Map<number, TDState>();
-		let buySetup = 0;
-		let sellSetup = 0;
-		let activeBuyCountdown = false;
-		let activeSellCountdown = false;
-		let buyCountdown = 0;
-		let sellCountdown = 0;
-
-		for (let i = 4; i < data.length; i++) {
-			const currentClose = data[i].close;
-			const closeLag4 = data[i - 4].close;
-			const time = data[i].time as number;
-
-			if (currentClose < closeLag4) {
-				buySetup++;
-				sellSetup = 0;
-			} else if (currentClose > closeLag4) {
-				sellSetup++;
-				buySetup = 0;
-			} else {
-				buySetup = 0;
-				sellSetup = 0;
-			}
-
-			if (buySetup === 9) {
-				markers.push({
-					time: data[i].time,
-					position: "belowBar",
-					color: "#10B981",
-					shape: "arrowUp",
-					text: "9",
-					size: 2,
-				});
-				tempMap.set(time, {
-					label: "Bullish Setup (9)",
-					type: "buy",
-					stage: "setup",
-					description: "Potential reversal to the upside",
-				});
-				activeBuyCountdown = true;
-				buyCountdown = 0;
-				activeSellCountdown = false;
-				sellCountdown = 0;
-				buySetup = 0;
-			}
-			if (sellSetup === 9) {
-				markers.push({
-					time: data[i].time,
-					position: "aboveBar",
-					color: "#EF4444",
-					shape: "arrowDown",
-					text: "9",
-					size: 2,
-				});
-				tempMap.set(time, {
-					label: "Bearish Setup (9)",
-					type: "sell",
-					stage: "setup",
-					description: "Potential reversal to the downside",
-				});
-				activeSellCountdown = true;
-				sellCountdown = 0;
-				activeBuyCountdown = false;
-				buyCountdown = 0;
-				sellSetup = 0;
-			}
-
-			if (activeBuyCountdown && i >= 2) {
-				const lowLag2 = data[i - 2].low;
-				if (currentClose <= lowLag2) {
-					buyCountdown++;
-					if (buyCountdown === 13) {
-						markers.push({
-							time: data[i].time,
-							position: "belowBar",
-							color: "#F59E0B",
-							shape: "circle",
-							text: "13",
-							size: 2,
-						});
-						tempMap.set(time, {
-							label: "Buy Exhaustion (13)",
-							type: "buy",
-							stage: "countdown",
-							description: "Trend likely exhausted, look for entry",
-						});
-						activeBuyCountdown = false;
-						buyCountdown = 0;
-					}
-				}
-			}
-			if (activeSellCountdown && i >= 2) {
-				const highLag2 = data[i - 2].high;
-				if (currentClose >= highLag2) {
-					sellCountdown++;
-					if (sellCountdown === 13) {
-						markers.push({
-							time: data[i].time,
-							position: "aboveBar",
-							color: "#F59E0B",
-							shape: "circle",
-							text: "13",
-							size: 2,
-						});
-						tempMap.set(time, {
-							label: "Sell Exhaustion (13)",
-							type: "sell",
-							stage: "countdown",
-							description: "Trend likely exhausted, look for short",
-						});
-						activeSellCountdown = false;
-						sellCountdown = 0;
-					}
-				}
-			}
-		}
-		setTdMap(tempMap);
-		return markers;
+	const getSRStructureKey = (data: BTCData[], stableCount: number) => {
+		if (stableCount <= 0) return "0";
+		const last = data[stableCount - 1];
+		return `${stableCount}:${last.time}:${last.open}:${last.high}:${last.low}:${last.close}`;
 	};
 
-	const refreshAllMarkers = (data: BTCData[]) => {
-		if (!markersPrimitive) return;
-		const tdEnabled = !!untrack(() => indicators()).tdSeq;
-		const stableData = getStableChartData(data);
-		const last = stableData[stableData.length - 1];
-		const signature = tdEnabled
-			? `td:${stableData.length}:${last ? `${last.time}:${last.close}` : "0"}`
-			: "off";
-		if (signature === lastMarkersSignature) return;
-		lastMarkersSignature = signature;
+	const detachSRChannel = () => {
+		if (!srAttached || !candlestickSeries || !srChannelPrimitive) return;
+		srChannelPrimitive.clear();
+		candlestickSeries.detachPrimitive(srChannelPrimitive);
+		srAttached = false;
+	};
 
-		if (!tdEnabled) {
-			// Only touch the reactive map when it actually holds state.
-			if (hasTdState) {
-				hasTdState = false;
-				setTdMap(new Map());
-			}
-			markersPrimitive.setMarkers([]);
+	const clearSRChannelForHistory = () => {
+		srChannels = [];
+		srStructureKey = "";
+		srChannelPrimitive?.clear();
+	};
+
+	/**
+	 * Keep the SR Channel primitive in sync with the current bars.
+	 * - Indicator off: detach the primitive and do zero computation.
+	 * - Same closed-candle structure: only reclassify <= 6 channels in O(1).
+	 * - New history / pagination / closed candle: recompute the channel levels.
+	 */
+	const syncSRChannels = (data: BTCData[], forceRecompute = false) => {
+		const enabled = !!untrack(() => indicators()).srChannel;
+		if (!enabled) {
+			detachSRChannel();
+			srChannels = [];
+			srStructureKey = "";
+			return;
+		}
+		if (!chart || !candlestickSeries) return;
+
+		if (!srChannelPrimitive) srChannelPrimitive = new SRChannelPrimitive();
+		if (!srAttached) {
+			candlestickSeries.attachPrimitive(srChannelPrimitive);
+			srAttached = true;
+			srStructureKey = "";
+		}
+
+		const stableCount = getStableCount(data);
+		const latestClose = data[data.length - 1]?.close;
+		const stableClose =
+			stableCount > 0 ? data[stableCount - 1].close : undefined;
+		const close = latestClose ?? stableClose;
+		if (close === undefined) {
+			srChannels = [];
+			srStructureKey = "0";
+			srChannelPrimitive.setChannels(srChannels);
 			return;
 		}
 
-		const tdMarkers = calculateTDMarkers(stableData);
-		hasTdState = true;
-		markersPrimitive.setMarkers(tdMarkers);
+		const structureKey = getSRStructureKey(data, stableCount);
+		if (forceRecompute || structureKey !== srStructureKey) {
+			const stableData =
+				stableCount === data.length ? data : data.slice(0, stableCount);
+			const levels = computeSRChannelLevels(
+				stableData,
+				DEFAULT_SR_CHANNEL_OPTIONS,
+			);
+			srChannels = applySRChannelColors(levels, close);
+			srStructureKey = structureKey;
+			srChannelPrimitive.setChannels(srChannels);
+			return;
+		}
+
+		const next = reclassifySRChannels(srChannels, close);
+		if (next.changed) {
+			srChannels = next.channels as SRChannel[];
+			srChannelPrimitive.setChannels(srChannels);
+		}
 	};
 
 	// --- Modified Fetch History ---
@@ -879,7 +811,7 @@ export default function BTCChart() {
 		}
 	};
 
-	// --- Coalesced live updates (one frame = at most one legend/TD pass) ---
+	// --- Coalesced live updates (one frame = at most one legend/SR pass) ---
 	const flushLiveUpdate = () => {
 		liveFlushHandle = null;
 		liveFlushMode = null;
@@ -1141,7 +1073,7 @@ export default function BTCChart() {
 						appended = true;
 					}
 
-					// One batched legend/TD pass per frame instead of per message.
+					// One batched legend/SR color pass per frame instead of per message.
 					if (appended) scheduleLiveUpdate();
 				}
 			} catch (err) {
@@ -1154,7 +1086,7 @@ export default function BTCChart() {
 		const lastCandle = allData[allData.length - 1];
 		if (!lastCandle) return;
 
-		refreshAllMarkers(allData);
+		syncSRChannels(allData);
 		updateLegendToLatest(allData);
 	};
 
@@ -1200,7 +1132,6 @@ export default function BTCChart() {
 				lastCandle.close >= lastCandle.open
 					? "text-emerald-500"
 					: "text-rose-500",
-			tdLabel: untrack(() => tdMap()).get(lastCandle.time as number)?.label,
 			openRaw: lastCandle.open,
 			closeRaw: lastCandle.close,
 			x: 0,
@@ -1221,7 +1152,7 @@ export default function BTCChart() {
 			scaleMargins: { top: 0.1, bottom: 0.1 },
 		});
 
-		refreshAllMarkers(currentData);
+		syncSRChannels(currentData);
 	};
 
 	// --- History Memo with 5-minute TTL Cache (replaces @tanstack/solid-query) ---
@@ -1310,20 +1241,12 @@ export default function BTCChart() {
 							cancelLiveUpdate();
 							liveDirty = false;
 							legendHoveredTime = null;
-							lastMarkersSignature = "";
-							hasTdState = false;
 							setCurrentPrice(cloned[cloned.length - 1].close);
 							lastLoadedSymbol = targetSymbol;
 							lastLoadedInterval = targetInterval;
 						}
 
-						try {
-							markersPrimitive?.setMarkers([]);
-							if (hasTdState) setTdMap(new Map());
-							hasTdState = false;
-						} catch {
-							/* ignore */
-						}
+						clearSRChannelForHistory();
 
 						candlestickSeries.setData(cloned);
 						if (volumeSeries) {
@@ -1450,10 +1373,7 @@ export default function BTCChart() {
 			visible: false,
 		});
 
-		markersPrimitive = createSeriesMarkers(
-			candlestickSeries,
-			[],
-		) as unknown as ISeriesMarkersPrimitive;
+		srChannelPrimitive = new SRChannelPrimitive();
 
 		const _createLineSeries = (color: string) =>
 			(chart as IChartApi).addSeries(LineSeries, {
@@ -1527,16 +1447,6 @@ export default function BTCChart() {
 
 			const snapY = candlestickSeries.priceToCoordinate(candle.close);
 
-			const tdStatus = untrack(() => tdMap()).get(Number(param.time));
-			let tdColor = "";
-			if (tdStatus) {
-				if (tdStatus.type === "buy")
-					tdColor = "bg-emerald-50 text-emerald-700 border-emerald-100";
-				else tdColor = "bg-rose-50 text-rose-700 border-rose-100";
-				if (tdStatus.stage === "countdown")
-					tdColor = "bg-amber-50 text-amber-700 border-amber-100";
-			}
-
 			lastTooltipTime = param.time as number;
 			cachedTooltipData = {
 				time: dateStr,
@@ -1552,9 +1462,6 @@ export default function BTCChart() {
 				currencySymbol: "$",
 				changeColor:
 					candle.close >= candle.open ? "text-emerald-600" : "text-rose-500",
-				tdLabel: tdStatus?.label,
-				tdColor,
-				tdDescription: tdStatus?.description,
 			};
 
 			setLegendData({
@@ -1645,6 +1552,10 @@ export default function BTCChart() {
 			if (crosshairRafId !== null) cancelAnimationFrame(crosshairRafId);
 			if (wsPingInterval !== undefined) window.clearInterval(wsPingInterval);
 			if (favoriteSaveTimer) window.clearTimeout(favoriteSaveTimer);
+			srChannelPrimitive?.clear();
+			srAttached = false;
+			srChannels = [];
+			srStructureKey = "";
 			if (chart) {
 				try {
 					chart.remove();
@@ -1656,7 +1567,7 @@ export default function BTCChart() {
 				chart = undefined;
 				candlestickSeries = undefined;
 				volumeSeries = undefined;
-				markersPrimitive = undefined;
+				srChannelPrimitive = undefined;
 			}
 		};
 	});
@@ -2534,14 +2445,21 @@ export default function BTCChart() {
 									})()}
 								</div>
 
-								<Show when={Object.values(indicators()).some((v) => v)}>
-									<div class="bg-black/20 p-1.5 rounded w-fit flex flex-col gap-0.5 tabular-nums sm:flex-row sm:flex-wrap sm:gap-x-3 sm:gap-y-px">
-										<Show when={indicators().tdSeq && t().tdLabel}>
-											<div class="flex items-center gap-1.5 text-[10px] leading-none font-bold opacity-90">
-												<span class="text-emerald-500">TD Sequential</span>
-												<span class="text-emerald-500">{t().tdLabel}</span>
-											</div>
-										</Show>
+								<Show when={indicators().srChannel}>
+									<div class="bg-black/20 p-1.5 rounded w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-bold tabular-nums">
+										<span class="text-sky-400">SR Channel</span>
+										<span class="flex items-center gap-1 text-slate-300">
+											<span class="h-2 w-2 rounded-sm border border-rose-400/70 bg-rose-500/30" />
+											Resistance
+										</span>
+										<span class="flex items-center gap-1 text-slate-300">
+											<span class="h-2 w-2 rounded-sm border border-green-400/70 bg-green-500/30" />
+											Support
+										</span>
+										<span class="flex items-center gap-1 text-slate-300">
+											<span class="h-2 w-2 rounded-sm border border-slate-400/70 bg-slate-400/30" />
+											Inside
+										</span>
 									</div>
 								</Show>
 							</>
