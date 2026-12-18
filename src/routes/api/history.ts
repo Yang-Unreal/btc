@@ -4,6 +4,27 @@ import { HL_INTERVAL_MAP } from "../../lib/constants";
 import type { Interval } from "../../lib/types";
 
 const HL_API = "https://api.hyperliquid.xyz/info";
+const UPSTREAM_TIMEOUT_MS = 8_000;
+const UPSTREAM_RETRY_DELAY_MS = 300;
+const UPSTREAM_MAX_ATTEMPTS = 2;
+
+class UpstreamHistoryError extends Error {
+	readonly retryable: boolean;
+	readonly upstreamStatus?: number;
+
+	constructor(
+		message: string,
+		options: { retryable: boolean; upstreamStatus?: number },
+	) {
+		super(message);
+		this.name = "UpstreamHistoryError";
+		this.retryable = options.retryable;
+		this.upstreamStatus = options.upstreamStatus;
+	}
+}
+
+const sleep = (ms: number) =>
+	new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // Hyperliquid candle object
 interface HLCandle {
@@ -99,28 +120,126 @@ async function fetchHLCandles(
 	startTimeMs: number,
 	endTimeMs: number,
 ): Promise<number[][]> {
-	const response = await fetch(HL_API, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			type: "candleSnapshot",
-			req: {
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+	try {
+		const response = await fetch(HL_API, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				type: "candleSnapshot",
+				req: {
+					coin,
+					interval: hlInterval,
+					startTime: startTimeMs,
+					endTime: endTimeMs,
+				},
+			}),
+			signal: controller.signal,
+		});
+
+		if (!response.ok) {
+			throw new UpstreamHistoryError(
+				response.status === 429
+					? "Market data provider rate limited the request"
+					: `Market data provider request failed (HTTP ${response.status})`,
+				{
+					retryable: response.status === 429 || response.status >= 500,
+					upstreamStatus: response.status,
+				},
+			);
+		}
+
+		let data: unknown;
+		try {
+			data = await response.json();
+		} catch {
+			throw new UpstreamHistoryError(
+				"Market data provider returned invalid JSON",
+				{ retryable: true },
+			);
+		}
+		if (!Array.isArray(data)) {
+			throw new UpstreamHistoryError(
+				"Market data provider returned an unexpected payload",
+				{ retryable: true },
+			);
+		}
+
+		const seen = new Set<number>();
+		const mapped: number[][] = [];
+		for (const item of data as HLCandle[]) {
+			const row = mapHLCandle(item);
+			if (!row.every((value) => Number.isFinite(value))) continue;
+			if (seen.has(row[0])) continue;
+			seen.add(row[0]);
+			mapped.push(row);
+		}
+		mapped.sort((a, b) => a[0] - b[0]);
+		return mapped;
+	} catch (error) {
+		if (controller.signal.aborted) {
+			throw new UpstreamHistoryError("Market data provider request timed out", {
+				retryable: true,
+			});
+		}
+		if (error instanceof UpstreamHistoryError) throw error;
+		throw new UpstreamHistoryError(
+			error instanceof Error
+				? `Market data provider request failed: ${error.message}`
+				: "Market data provider request failed",
+			{ retryable: true },
+		);
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
+/**
+ * Upstream candle fetch with a single short-backoff retry for transient
+ * failures (429, 5xx, timeouts, network errors, malformed payloads). For
+ * initial loads an empty array is also retried and then rejected so it never
+ * gets cached as a valid 5-minute `200 []` response.
+ */
+async function fetchHLCandlesWithRetry(
+	coin: string,
+	hlInterval: string,
+	startTimeMs: number,
+	endTimeMs: number,
+	requireData: boolean,
+): Promise<number[][]> {
+	let lastError: unknown;
+	for (let attempt = 0; attempt < UPSTREAM_MAX_ATTEMPTS; attempt++) {
+		try {
+			const rows = await fetchHLCandles(
 				coin,
-				interval: hlInterval,
-				startTime: startTimeMs,
-				endTime: endTimeMs,
-			},
-		}),
-	});
-
-	if (!response.ok) return [];
-
-	const data: HLCandle[] = await response.json();
-	if (!Array.isArray(data)) return [];
-
-	const mapped = data.map(mapHLCandle);
-	mapped.sort((a, b) => a[0] - b[0]);
-	return mapped;
+				hlInterval,
+				startTimeMs,
+				endTimeMs,
+			);
+			if (requireData && rows.length === 0) {
+				lastError = new UpstreamHistoryError(
+					"No market data returned by provider",
+					{ retryable: true },
+				);
+			} else {
+				return rows;
+			}
+		} catch (error) {
+			lastError = error;
+			if (error instanceof UpstreamHistoryError && !error.retryable) {
+				break;
+			}
+		}
+		if (attempt < UPSTREAM_MAX_ATTEMPTS - 1) {
+			await sleep(UPSTREAM_RETRY_DELAY_MS);
+		}
+	}
+	throw lastError instanceof Error
+		? lastError
+		: new UpstreamHistoryError("Market data request failed", {
+				retryable: true,
+			});
 }
 
 export const GET: APIHandler = async ({ request }) => {
@@ -137,7 +256,7 @@ export const GET: APIHandler = async ({ request }) => {
 	const cacheKey = `history_hl_${symbol}_${currency}_${interval}_${toParam || "latest"}`;
 	const cachedData = apiCache.get(cacheKey);
 
-	if (cachedData) {
+	if (Array.isArray(cachedData) && cachedData.length > 0) {
 		return Response.json(cachedData);
 	}
 
@@ -148,11 +267,12 @@ export const GET: APIHandler = async ({ request }) => {
 			const intervalMs = intervalToMs(hlInterval);
 			const startTimeMs = Math.max(0, endTimeMs - intervalMs * 1000);
 
-			const pageData = await fetchHLCandles(
+			const pageData = await fetchHLCandlesWithRetry(
 				symbol,
 				hlInterval,
 				startTimeMs,
 				endTimeMs,
+				false,
 			);
 			// Exclude the candle at exactly endTime (it's the boundary from the previous fetch)
 			let filtered = pageData.filter(
@@ -165,7 +285,11 @@ export const GET: APIHandler = async ({ request }) => {
 				filtered = aggregateToMonthly(filtered);
 			}
 
-			apiCache.set(cacheKey, filtered, CACHE_DURATIONS.HISTORICAL_DATA);
+			// An empty page is a valid end-of-history answer, but must never
+			// poison the cache (and failed fetches above throw before here).
+			if (filtered.length > 0) {
+				apiCache.set(cacheKey, filtered, CACHE_DURATIONS.HISTORICAL_DATA);
+			}
 			return Response.json(filtered);
 		}
 
@@ -174,11 +298,12 @@ export const GET: APIHandler = async ({ request }) => {
 		const intervalMs = intervalToMs(hlInterval);
 		const startTimeMs = Math.max(0, now - intervalMs * 3000);
 
-		const mappedData = await fetchHLCandles(
+		const mappedData = await fetchHLCandlesWithRetry(
 			symbol,
 			hlInterval,
 			startTimeMs,
 			now,
+			true,
 		);
 
 		// If fewer than 2000, try to supplement with older data
@@ -193,12 +318,20 @@ export const GET: APIHandler = async ({ request }) => {
 
 			for (let page = 0; page < pagesNeeded; page++) {
 				const pageStartMs = Math.max(0, cursor - intervalMs * 1000);
-				const pageData = await fetchHLCandles(
-					symbol,
-					hlInterval,
-					pageStartMs,
-					cursor,
-				);
+				let pageData: number[][];
+				try {
+					pageData = await fetchHLCandlesWithRetry(
+						symbol,
+						hlInterval,
+						pageStartMs,
+						cursor,
+						false,
+					);
+				} catch {
+					// Older-page supplementation is best effort: keep the fresh
+					// page instead of failing the whole chart load.
+					break;
+				}
 				if (pageData.length === 0) break;
 				olderData = [...pageData, ...olderData];
 				cursor = pageData[0][0] * 1000;
@@ -225,15 +358,29 @@ export const GET: APIHandler = async ({ request }) => {
 			finalData = aggregateToMonthly(finalData);
 		}
 
+		if (finalData.length === 0) {
+			throw new UpstreamHistoryError(`No market data available for ${symbol}`, {
+				retryable: true,
+			});
+		}
+
 		apiCache.set(cacheKey, finalData, CACHE_DURATIONS.HISTORICAL_DATA);
 		return Response.json(finalData);
 	} catch (error) {
 		console.error("Hyperliquid History API Error:", error);
 		const stale = apiCache.getStale(cacheKey);
-		if (stale) {
+		if (Array.isArray(stale) && stale.length > 0) {
 			return Response.json(stale);
 		}
-		return Response.json({ error: "Internal Server Error" }, { status: 500 });
+		const message =
+			error instanceof UpstreamHistoryError
+				? error.message
+				: "Failed to fetch market history";
+		const status =
+			error instanceof UpstreamHistoryError && error.upstreamStatus === 429
+				? 429
+				: 502;
+		return Response.json({ error: message }, { status });
 	}
 };
 
