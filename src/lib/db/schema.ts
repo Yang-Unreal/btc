@@ -17,6 +17,7 @@ export const userSettings = pgTable("user_settings", {
 	currency: text("currency").notNull().default("USD"),
 	interval: text("interval").notNull().default("1h"),
 	favoriteIntervals: text("favorite_intervals"), // Store as JSON string: ["4h", "1h"]
+	favoriteAssets: text("favorite_assets"), // Ordered JSON string array: ["ETH", "BTC"]
 	indicators: text("indicators"), // Store as JSON string since pg-core json might vary
 	indicatorHeights: text("indicator_heights"), // Store as JSON string for oscillators/atr heights
 	notificationsEnabled: text("notifications_enabled").notNull().default("true"), // "true" or "false"

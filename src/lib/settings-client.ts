@@ -14,6 +14,7 @@
 export interface SettingsSnapshot {
 	interval?: string;
 	favoriteIntervals?: string[];
+	favoriteAssets?: string[] | null;
 	indicators?: Record<string, boolean> | null;
 	indicatorHeights?: Record<string, number> | null;
 	accountBalance?: string;

@@ -21,6 +21,11 @@ import {
 	untrack,
 } from "solid-js";
 import { HL_INTERVAL_MAP, SUPPORTED_ASSETS } from "../lib/constants";
+import {
+	moveFavoriteAsset,
+	pinFavoriteAsset,
+	sortIntervalsAsc,
+} from "../lib/favorites-order";
 import { formatCryptoPrice } from "../lib/format";
 import {
 	applySRChannelColors,
@@ -80,14 +85,17 @@ const normalizeIndicators = (raw: unknown): Record<string, boolean> => {
 /** Every interval this chart can load, shared by the dropdown and validation. */
 const intervals: { label: string; value: Interval }[] = [
 	{ label: "1m", value: "1m" },
+	{ label: "3m", value: "3m" },
 	{ label: "5m", value: "5m" },
 	{ label: "15m", value: "15m" },
 	{ label: "30m", value: "30m" },
-	{ label: "1H", value: "1h" },
-	{ label: "4H", value: "4h" },
-	{ label: "12H", value: "12h" },
-	{ label: "1D", value: "1d" },
-	{ label: "1W", value: "1w" },
+	{ label: "1h", value: "1h" },
+	{ label: "2h", value: "2h" },
+	{ label: "4h", value: "4h" },
+	{ label: "12h", value: "12h" },
+	{ label: "1d", value: "1d" },
+	{ label: "3d", value: "3d" },
+	{ label: "1w", value: "1w" },
 	{ label: "1M", value: "1M" },
 ];
 
@@ -95,7 +103,34 @@ const isInterval = (value: unknown): value is Interval =>
 	intervals.some((option) => option.value === value);
 
 const sanitizeIntervals = (value: unknown): Interval[] =>
-	Array.isArray(value) ? value.filter(isInterval) : [];
+	sortIntervalsAsc(
+		Array.isArray(value) ? value.filter(isInterval) : ([] as Interval[]),
+	);
+
+const SUPPORTED_ASSET_SYMBOLS = new Set(
+	SUPPORTED_ASSETS.map((asset) => asset.symbol),
+);
+
+const sanitizeFavoriteAssets = (value: unknown): string[] => {
+	if (!Array.isArray(value)) return [];
+	const seen = new Set<string>();
+	const symbols: string[] = [];
+	for (const item of value) {
+		if (
+			typeof item !== "string" ||
+			seen.has(item) ||
+			!SUPPORTED_ASSET_SYMBOLS.has(item)
+		) {
+			continue;
+		}
+		seen.add(item);
+		symbols.push(item);
+	}
+	return symbols;
+};
+
+const STAR_PATH =
+	"M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z";
 
 /**
  * Close a socket without the browser's "closed before the connection is
@@ -421,13 +456,26 @@ export default function BTCChart() {
 	const [assetSearchQuery, setAssetSearchQuery] = createSignal("");
 	const [showIndicatorMenu, setShowIndicatorMenu] = createSignal(false);
 
+	const writeFavoriteAssetsLocal = (symbols: string[]) => {
+		try {
+			if (typeof localStorage !== "undefined") {
+				localStorage.setItem("btc_favorite_assets", JSON.stringify(symbols));
+			}
+		} catch {
+			// ignore
+		}
+	};
+
 	const initialFavorites: string[] = (() => {
+		if (Array.isArray(bootSettings?.favoriteAssets)) {
+			return sanitizeFavoriteAssets(bootSettings.favoriteAssets);
+		}
 		try {
 			if (typeof localStorage !== "undefined") {
 				const saved = localStorage.getItem("btc_favorite_assets");
 				if (saved) {
 					const parsed = JSON.parse(saved);
-					if (Array.isArray(parsed)) return parsed;
+					if (Array.isArray(parsed)) return sanitizeFavoriteAssets(parsed);
 				}
 			}
 		} catch {
@@ -444,6 +492,71 @@ export default function BTCChart() {
 		return Array.isArray(raw) ? raw : [];
 	};
 
+	const [favoriteToast, setFavoriteToast] = createSignal<string | null>(null);
+	let favoriteToastTimer: number | undefined;
+	let favoriteSaveSeq = 0;
+	let suppressAssetClickUntil = 0;
+
+	const showFavoriteToast = (message: string) => {
+		setFavoriteToast(message);
+		if (favoriteToastTimer !== undefined)
+			window.clearTimeout(favoriteToastTimer);
+		favoriteToastTimer = window.setTimeout(() => {
+			favoriteToastTimer = undefined;
+			setFavoriteToast(null);
+		}, 5_000);
+	};
+
+	const persistFavoriteAssets = (
+		candidate: readonly string[],
+		previous: readonly string[],
+	) => {
+		const next = sanitizeFavoriteAssets(candidate);
+		const prev = sanitizeFavoriteAssets(previous);
+		const unchanged =
+			next.length === prev.length && next.every((s, i) => s === prev[i]);
+		if (unchanged) return;
+
+		// Optimistic, synchronous UI + local persistence. The server response
+		// only confirms this write; a failure rolls the same snapshot back.
+		setFavoriteAssets(next);
+		writeFavoriteAssetsLocal(next);
+		primeSettings({ favoriteAssets: next });
+
+		const seq = ++favoriteSaveSeq;
+		void (async () => {
+			try {
+				const res = await fetch("/api/settings", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ favoriteAssets: next }),
+				});
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			} catch (err) {
+				console.error("Failed to save favorite assets", err);
+				if (seq !== favoriteSaveSeq) return;
+				const current = getFavoriteAssets();
+				const stillOptimistic =
+					current.length === next.length &&
+					current.every((s, i) => s === next[i]);
+				if (!stillOptimistic) return;
+				setFavoriteAssets(prev);
+				writeFavoriteAssetsLocal(prev);
+				primeSettings({ favoriteAssets: prev });
+				showFavoriteToast(
+					"Could not save favorite markets. Restored the previous order.",
+				);
+			}
+		})();
+	};
+
+	const applyLoadedFavoriteAssets = (value: unknown) => {
+		const next = sanitizeFavoriteAssets(value);
+		setFavoriteAssets(next);
+		writeFavoriteAssetsLocal(next);
+		primeSettings({ favoriteAssets: next });
+	};
+
 	// The asset menu holds 90+ rows; filtering it inline in JSX re-read the query
 	// (and rebuilt a fresh array) for every row on every keystroke. One memo per
 	// concern computes it once per change, and the menu only mounts while open.
@@ -458,44 +571,191 @@ export default function BTCChart() {
 		);
 	});
 	const favoriteAssetRows = createMemo(() => {
-		const favorites = new Set(getFavoriteAssets());
-		return visibleAssets().filter((asset) => favorites.has(asset.symbol));
+		const query = assetQuery();
+		const rows: AssetConfig[] = [];
+		for (const symbol of getFavoriteAssets()) {
+			const asset = SUPPORTED_ASSETS.find((a) => a.symbol === symbol);
+			if (!asset) continue;
+			if (
+				query &&
+				!asset.symbol.toLowerCase().includes(query) &&
+				!asset.name.toLowerCase().includes(query)
+			) {
+				continue;
+			}
+			rows.push(asset);
+		}
+		return rows;
 	});
 
 	const toggleFavorite = (symbol: string) => {
-		setFavoriteAssets((prev) => {
-			const list = Array.isArray(prev) ? prev : [];
-			const next = list.includes(symbol)
-				? list.filter((s) => s !== symbol)
-				: [...list, symbol];
-			try {
-				if (typeof localStorage !== "undefined") {
-					localStorage.setItem("btc_favorite_assets", JSON.stringify(next));
-				}
-			} catch {
-				// ignore
-			}
-			return next;
-		});
+		const current = getFavoriteAssets();
+		const next = current.includes(symbol)
+			? current.filter((s) => s !== symbol)
+			: [...current, symbol];
+		persistFavoriteAssets(next, current);
 	};
 
-	let favoriteSaveTimer: number | undefined;
-	const saveFavoritesToDb = (symbols: string[]) => {
-		try {
-			if (typeof localStorage !== "undefined") {
-				localStorage.setItem("btc_favorite_assets", JSON.stringify(symbols));
+	const pinFavorite = (symbol: string) => {
+		const current = getFavoriteAssets();
+		if (current[0] === symbol) return;
+		persistFavoriteAssets(pinFavoriteAsset(current, symbol), current);
+	};
+
+	const reorderFavorite = (fromIndex: number, toIndex: number) => {
+		const current = getFavoriteAssets();
+		const next = moveFavoriteAsset(current, fromIndex, toIndex);
+		persistFavoriteAssets(next, current);
+	};
+
+	// Pointer-events drag state for the FAVORITES section (works on touch too;
+	// HTML5 drag-and-drop alone never fires on mobile).
+	const [draggingAsset, setDraggingAsset] = createSignal<string | null>(null);
+	const [dragOverAsset, setDragOverAsset] = createSignal<string | null>(null);
+	const [dragOffsetY, setDragOffsetY] = createSignal(0);
+	let assetDrag:
+		| {
+				symbol: string;
+				pointerId: number;
+				startY: number;
+				moved: boolean;
+				target: string | null;
+				captureEl: HTMLElement | null;
+		  }
+		| undefined;
+
+	const findFavoriteDropTarget = (
+		clientY: number,
+		draggingSymbol: string,
+	): string | null => {
+		const rows = Array.from(
+			document.querySelectorAll<HTMLElement>("[data-favorite-row]"),
+		).filter((el) => el.getClientRects().length > 0);
+		let closest: { symbol: string; distance: number } | null = null;
+		for (const row of rows) {
+			const symbol = row.dataset.favoriteSymbol;
+			if (!symbol || symbol === draggingSymbol) continue;
+			const rect = row.getBoundingClientRect();
+			const distance =
+				clientY < rect.top
+					? rect.top - clientY
+					: clientY > rect.bottom
+						? clientY - rect.bottom
+						: 0;
+			if (!closest || distance < closest.distance) {
+				closest = { symbol, distance };
 			}
-		} catch {
-			// ignore
 		}
-		if (favoriteSaveTimer) window.clearTimeout(favoriteSaveTimer);
-		favoriteSaveTimer = window.setTimeout(() => {
-			fetch("/api/favorites", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ symbols }),
-			}).catch((err) => console.error("Failed to save favorites", err));
-		}, 300);
+		return closest?.symbol ?? null;
+	};
+
+	const detachAssetDragListeners = () => {
+		window.removeEventListener("pointermove", handleAssetDragMove);
+		window.removeEventListener("pointerup", handleAssetDragEnd);
+		window.removeEventListener("pointercancel", handleAssetDragCancel);
+	};
+
+	const clearAssetDragState = () => {
+		detachAssetDragListeners();
+		const drag = assetDrag;
+		assetDrag = undefined;
+		if (drag?.captureEl) {
+			try {
+				drag.captureEl.releasePointerCapture(drag.pointerId);
+			} catch {
+				// capture already released
+			}
+		}
+		setDraggingAsset(null);
+		setDragOverAsset(null);
+		setDragOffsetY(0);
+	};
+
+	const cancelAssetDrag = () => {
+		if (!assetDrag) return;
+		clearAssetDragState();
+	};
+
+	const handleAssetDragMove = (event: PointerEvent) => {
+		const drag = assetDrag;
+		if (!drag || event.pointerId !== drag.pointerId) return;
+		event.preventDefault();
+		const delta = event.clientY - drag.startY;
+		if (!drag.moved && Math.abs(delta) > 4) drag.moved = true;
+		if (!drag.moved) return;
+		setDragOffsetY(delta);
+		const target = findFavoriteDropTarget(event.clientY, drag.symbol);
+		drag.target = target;
+		setDragOverAsset(target);
+	};
+
+	const handleAssetDragEnd = (event: PointerEvent) => {
+		const drag = assetDrag;
+		if (!drag || event.pointerId !== drag.pointerId) return;
+		event.preventDefault();
+		const moved = drag.moved;
+		const symbol = drag.symbol;
+		const target = drag.target;
+		clearAssetDragState();
+		if (!moved) return;
+		// The pointerup that concludes a drag must not select a market.
+		suppressAssetClickUntil = Date.now() + 300;
+		if (!target || target === symbol) return;
+		const current = getFavoriteAssets();
+		const fromIndex = current.indexOf(symbol);
+		const toIndex = current.indexOf(target);
+		if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
+		reorderFavorite(fromIndex, toIndex);
+	};
+
+	const handleAssetDragCancel = (event: PointerEvent) => {
+		const drag = assetDrag;
+		if (!drag || event.pointerId !== drag.pointerId) return;
+		clearAssetDragState();
+	};
+
+	const beginAssetDrag = (event: PointerEvent, symbol: string) => {
+		if (!event.isPrimary) return;
+		if (event.pointerType === "mouse" && event.button !== 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		cancelAssetDrag();
+		const captureEl = event.currentTarget as HTMLElement | null;
+		try {
+			captureEl?.setPointerCapture(event.pointerId);
+		} catch {
+			// pointer capture is best-effort
+		}
+		assetDrag = {
+			symbol,
+			pointerId: event.pointerId,
+			startY: event.clientY,
+			moved: false,
+			target: null,
+			captureEl,
+		};
+		setDraggingAsset(symbol);
+		setDragOverAsset(null);
+		setDragOffsetY(0);
+		window.addEventListener("pointermove", handleAssetDragMove, {
+			passive: false,
+		});
+		window.addEventListener("pointerup", handleAssetDragEnd);
+		window.addEventListener("pointercancel", handleAssetDragCancel);
+	};
+
+	const selectAsset = (asset: AssetConfig) => {
+		if (Date.now() < suppressAssetClickUntil) return;
+		setActiveAsset(asset);
+		setShowAssetMenu(false);
+		setAssetSearchQuery("");
+		cancelAssetDrag();
+	};
+
+	const closeAssetMenu = () => {
+		cancelAssetDrag();
+		setShowAssetMenu(false);
+		setAssetSearchQuery("");
 	};
 
 	const [currentPrice, setCurrentPrice] = createSignal<number>(0);
@@ -516,6 +776,18 @@ export default function BTCChart() {
 	const [favoriteIntervals, setFavoriteIntervals] = createSignal<Interval[]>(
 		bootFavorites.length > 0 ? bootFavorites : ["4h"],
 	);
+	const sortedFavoriteIntervals = createMemo(() =>
+		sortIntervalsAsc(favoriteIntervals()),
+	);
+	const toggleFavoriteInterval = (value: Interval) => {
+		setFavoriteIntervals((current) => {
+			const list = Array.isArray(current) ? current : [];
+			const next = list.includes(value)
+				? list.filter((item) => item !== value)
+				: [...list, value];
+			return sortIntervalsAsc(next);
+		});
+	};
 	const [showIntervalDropdown, setShowIntervalDropdown] = createSignal(false);
 	let compactIntervalRef: HTMLDivElement | undefined;
 	let wideIntervalRef: HTMLDivElement | undefined;
@@ -546,10 +818,7 @@ export default function BTCChart() {
 			try {
 				// Shared, deduplicated client cache: the nav bar asks for the same
 				// payload, so this is still a single request per boot.
-				const [settingsData, favoritesRes] = await Promise.all([
-					getSettings(),
-					fetch("/api/favorites").catch(() => null),
-				]);
+				const settingsData = await getSettings();
 
 				if (settingsData.indicators) {
 					const normalized = normalizeIndicators(settingsData.indicators);
@@ -572,13 +841,18 @@ export default function BTCChart() {
 				);
 				if (savedFavorites.length > 0) setFavoriteIntervals(savedFavorites);
 
-				if (favoritesRes?.ok) {
-					const favData = await favoritesRes.json();
-					if (
-						Array.isArray(favData.favorites) &&
-						favData.favorites.length > 0
-					) {
-						setFavoriteAssets(favData.favorites);
+				if (Array.isArray(settingsData.favoriteAssets)) {
+					applyLoadedFavoriteAssets(settingsData.favoriteAssets);
+				} else {
+					// Legacy rows have no ordered favorite_assets JSON yet: migrate
+					// their favorite markets from the old table without writing a
+					// POST back during the first render.
+					const favoritesRes = await fetch("/api/favorites").catch(() => null);
+					if (favoritesRes?.ok) {
+						const favData = await favoritesRes.json();
+						if (Array.isArray(favData.favorites)) {
+							applyLoadedFavoriteAssets(favData.favorites);
+						}
 					}
 				}
 			} catch (e) {
@@ -640,7 +914,7 @@ export default function BTCChart() {
 	createEffect(
 		() => ({
 			loaded: settingsLoaded(),
-			currentFavorites: favoriteIntervals(),
+			currentFavorites: sortedFavoriteIntervals(),
 		}),
 		({ loaded, currentFavorites }) => {
 			if (!loaded) return;
@@ -661,23 +935,6 @@ export default function BTCChart() {
 			}).catch((err) =>
 				console.error("Failed to save favorite intervals", err),
 			);
-		},
-	);
-
-	// Persistence: Save favorite assets when changed (skipping the load echo)
-	let persistedFavoriteAssets: string | null = null;
-	createEffect(
-		() => ({ loaded: settingsLoaded(), symbols: getFavoriteAssets() }),
-		({ loaded, symbols }) => {
-			if (!loaded || symbols.length === 0) return;
-			const signature = JSON.stringify(symbols);
-			if (persistedFavoriteAssets === null) {
-				persistedFavoriteAssets = signature;
-				return;
-			}
-			if (signature === persistedFavoriteAssets) return;
-			persistedFavoriteAssets = signature;
-			saveFavoritesToDb(symbols);
 		},
 	);
 
@@ -2235,7 +2492,9 @@ export default function BTCChart() {
 			if (loadMoreTimer) clearTimeout(loadMoreTimer);
 			if (crosshairRafId !== null) cancelAnimationFrame(crosshairRafId);
 			if (wsPingInterval !== undefined) window.clearInterval(wsPingInterval);
-			if (favoriteSaveTimer) window.clearTimeout(favoriteSaveTimer);
+			cancelAssetDrag();
+			if (favoriteToastTimer !== undefined)
+				window.clearTimeout(favoriteToastTimer);
 			srChannelPrimitive?.clear();
 			srAttached = false;
 			srChannels = [];
@@ -2272,6 +2531,182 @@ export default function BTCChart() {
 		},
 	);
 
+	const favoriteRowStyle = (symbol: string) =>
+		draggingAsset() === symbol
+			? `transform: translate3d(0, ${dragOffsetY()}px, 0); will-change: transform; position: relative; z-index: 30; transition: none;`
+			: undefined;
+
+	const renderFavoriteAssetRow = (asset: AssetConfig) => (
+		<div
+			data-favorite-row
+			data-favorite-symbol={asset.symbol}
+			class={[
+				"w-full px-2.5 py-2 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between gap-2 transition-colors border-l-2",
+				activeAsset().symbol === asset.symbol
+					? "border-indigo-500 bg-white/5 text-white"
+					: "border-transparent text-slate-400",
+				draggingAsset() === asset.symbol
+					? "opacity-80 bg-[#1b2130] shadow-lg"
+					: "",
+				dragOverAsset() === asset.symbol && draggingAsset() !== asset.symbol
+					? "bg-indigo-500/10 ring-1 ring-inset ring-indigo-500/50"
+					: "",
+			]}
+			style={favoriteRowStyle(asset.symbol)}
+		>
+			<button
+				type="button"
+				class="touch-none cursor-grab active:cursor-grabbing p-1 -m-1 text-slate-500 hover:text-slate-300 shrink-0"
+				style="touch-action: none;"
+				aria-label={`Drag ${asset.symbol} to reorder`}
+				title="Drag to reorder"
+				onPointerDown={(event) => beginAssetDrag(event, asset.symbol)}
+			>
+				<svg class="w-3 h-3.5" fill="currentColor" viewBox="0 0 16 16">
+					<title>Drag to reorder</title>
+					<circle cx="5" cy="3.5" r="1.15" />
+					<circle cx="11" cy="3.5" r="1.15" />
+					<circle cx="5" cy="8" r="1.15" />
+					<circle cx="11" cy="8" r="1.15" />
+					<circle cx="5" cy="12.5" r="1.15" />
+					<circle cx="11" cy="12.5" r="1.15" />
+				</svg>
+			</button>
+			<button
+				type="button"
+				class="flex items-center gap-1.5 min-w-0 flex-1 text-left py-0.5"
+				onClick={() => selectAsset(asset)}
+			>
+				<span
+					class={
+						activeAsset().symbol === asset.symbol
+							? "text-white"
+							: "text-slate-200"
+					}
+				>
+					{asset.symbol}
+				</span>
+				<span class="text-slate-500">/USDC</span>
+			</button>
+			<div class="flex items-center gap-0.5 shrink-0">
+				<button
+					type="button"
+					aria-label="Pin to top"
+					title="Pin to top"
+					class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer text-slate-400 hover:text-amber-300"
+					onClick={(event) => {
+						event.stopPropagation();
+						pinFavorite(asset.symbol);
+					}}
+				>
+					<svg
+						class="w-3.5 h-3.5"
+						fill="none"
+						viewBox="0 0 24 24"
+						stroke="currentColor"
+					>
+						<title>Pin to top</title>
+						<path
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							stroke-width="2"
+							d="M5 4h14M12 20V9m0 0l-4 4m4-4l4 4"
+						/>
+					</svg>
+				</button>
+				<button
+					type="button"
+					aria-label="Remove from favorites"
+					title="Remove from favorites"
+					class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
+					onClick={(event) => {
+						event.stopPropagation();
+						toggleFavorite(asset.symbol);
+					}}
+				>
+					<svg
+						class="w-3.5 h-3.5 text-amber-400"
+						data-star-state="filled"
+						fill="currentColor"
+						viewBox="0 0 20 20"
+					>
+						<title>Remove from favorites</title>
+						<path d={STAR_PATH} />
+					</svg>
+				</button>
+			</div>
+		</div>
+	);
+
+	const renderSpotPairRow = (asset: AssetConfig) => {
+		const isFavorite = () => getFavoriteAssets().includes(asset.symbol);
+		return (
+			<div
+				data-spot-row
+				data-spot-symbol={asset.symbol}
+				class={[
+					"w-full px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between gap-2 transition-colors border-l-2",
+					activeAsset().symbol === asset.symbol
+						? "border-indigo-500 bg-white/5 text-white"
+						: "border-transparent text-slate-400",
+				]}
+			>
+				<button
+					type="button"
+					class="flex items-center gap-2 min-w-0 flex-1 text-left"
+					onClick={() => selectAsset(asset)}
+				>
+					<span
+						class={
+							activeAsset().symbol === asset.symbol
+								? "text-white"
+								: "text-slate-200"
+						}
+					>
+						{asset.symbol}
+					</span>
+					<span class="text-slate-500">/USDC</span>
+				</button>
+				<div class="flex items-center gap-1">
+					<span class="font-mono text-[9px] opacity-40 shrink-0 uppercase">
+						{asset.name}
+					</span>
+					<button
+						type="button"
+						aria-label={
+							isFavorite() ? "Remove from favorites" : "Add to favorites"
+						}
+						title={isFavorite() ? "Remove from favorites" : "Add to favorites"}
+						class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
+						onClick={(event) => {
+							event.stopPropagation();
+							toggleFavorite(asset.symbol);
+						}}
+					>
+						<svg
+							class={[
+								"w-3.5 h-3.5",
+								isFavorite()
+									? "text-amber-400"
+									: "text-slate-600 hover:text-slate-400",
+							]}
+							data-star-state={isFavorite() ? "filled" : "outline"}
+							fill={isFavorite() ? "currentColor" : "none"}
+							stroke={isFavorite() ? "none" : "currentColor"}
+							stroke-width={isFavorite() ? undefined : "1.5"}
+							viewBox="0 0 20 20"
+						>
+							<title>
+								{isFavorite() ? "Remove from favorites" : "Add to favorites"}
+							</title>
+							<path d={STAR_PATH} />
+						</svg>
+					</button>
+				</div>
+			</div>
+		);
+	};
+
 	return (
 		<div class="directive-card overflow-hidden">
 			{/* ===== COMPACT LAYOUT (Bitget-style) =====
@@ -2287,7 +2722,10 @@ export default function BTCChart() {
 						<div class="relative">
 							<button
 								type="button"
-								onClick={() => setShowAssetMenu(!showAssetMenu())}
+								onClick={() => {
+									if (showAssetMenu()) closeAssetMenu();
+									else setShowAssetMenu(true);
+								}}
 								class="flex items-center gap-1.5 text-sm font-black text-white"
 							>
 								<span class="text-white">{activeAsset().symbol}</span>
@@ -2297,15 +2735,9 @@ export default function BTCChart() {
 							<Show when={showAssetMenu() && isCompact()}>
 								<div
 									class="fixed inset-0 z-40"
-									onClick={() => {
-										setShowAssetMenu(false);
-										setAssetSearchQuery("");
-									}}
+									onClick={closeAssetMenu}
 									onKeyDown={(e) => {
-										if (e.key === "Escape") {
-											setShowAssetMenu(false);
-											setAssetSearchQuery("");
-										}
+										if (e.key === "Escape") closeAssetMenu();
 									}}
 									tabindex={-1}
 									role="button"
@@ -2324,58 +2756,32 @@ export default function BTCChart() {
 											autofocus
 										/>
 									</div>
-									<div class="max-h-80 overflow-y-auto no-scrollbar py-1">
+									<div class="max-h-80 overflow-y-auto overscroll-contain no-scrollbar py-1">
+										<Show
+											when={
+												!assetSearchQuery() && favoriteAssetRows().length > 0
+											}
+										>
+											<div class="px-3 py-1.5 text-[9px] font-bold text-amber-400 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
+												<svg
+													class="w-3 h-3"
+													fill="currentColor"
+													viewBox="0 0 20 20"
+												>
+													<title>Favorites</title>
+													<path d={STAR_PATH} />
+												</svg>
+												Favorites
+											</div>
+											<For each={favoriteAssetRows()}>
+												{(asset) => renderFavoriteAssetRow(asset)}
+											</For>
+										</Show>
 										<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1">
 											Spot Pairs
 										</div>
 										<For each={visibleAssets()}>
-											{(asset) => (
-												<button
-													type="button"
-													class={[
-														"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
-														activeAsset().symbol === asset.symbol
-															? "border-indigo-500 bg-white/5 text-white"
-															: "border-transparent text-slate-400",
-													]}
-													onClick={() => {
-														setActiveAsset(asset);
-														setShowAssetMenu(false);
-														setAssetSearchQuery("");
-													}}
-												>
-													<div class="flex items-center gap-2">
-														<span
-															class={
-																activeAsset().symbol === asset.symbol
-																	? "text-white"
-																	: "text-slate-200"
-															}
-														>
-															{asset.symbol}
-														</span>
-														<span class="text-slate-500">/USDC</span>
-													</div>
-													<div
-														onClick={(e) => {
-															e.stopPropagation();
-															toggleFavorite(asset.symbol);
-														}}
-														class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
-														role="button"
-														tabindex={0}
-													>
-														<svg
-															class="w-3.5 h-3.5 text-amber-400"
-															fill="currentColor"
-															viewBox="0 0 20 20"
-														>
-															<title>Remove from favorites</title>
-															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-														</svg>
-													</div>
-												</button>
-											)}
+											{(asset) => renderSpotPairRow(asset)}
 										</For>
 									</div>
 								</div>
@@ -2395,12 +2801,13 @@ export default function BTCChart() {
 
 				{/* Row 2: Favorite intervals + dropdown with all intervals */}
 				<div class="flex items-center gap-1.5 px-4 pb-2 overflow-x-auto no-scrollbar">
-					<For each={favoriteIntervals()}>
+					<For each={sortedFavoriteIntervals()}>
 						{(fav) => {
 							const opt = intervals.find((i) => i.value === fav);
 							return opt ? (
 								<button
 									type="button"
+									data-favorite-interval={opt.value}
 									class={[
 										"px-3 py-1.5 text-[12px] font-bold rounded-md shrink-0 transition-colors",
 										interval() === opt.value
@@ -2409,7 +2816,7 @@ export default function BTCChart() {
 									]}
 									onClick={() => setInterval(opt.value)}
 								>
-									{opt.label.toUpperCase()}
+									{opt.label}
 								</button>
 							) : null;
 						}}
@@ -2457,6 +2864,7 @@ export default function BTCChart() {
 								<For each={intervals}>
 									{(opt) => (
 										<div
+											data-interval-option={opt.value}
 											class="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
 											onClick={() => {
 												setInterval(opt.value);
@@ -2476,26 +2884,13 @@ export default function BTCChart() {
 												class="p-0.5"
 												onClick={(e) => {
 													e.stopPropagation();
-													const current = favoriteIntervals();
-													if (current.includes(opt.value)) {
-														setFavoriteIntervals(
-															current.filter((i) => i !== opt.value),
-														);
-													} else {
-														setFavoriteIntervals([...current, opt.value]);
-													}
+													toggleFavoriteInterval(opt.value);
 												}}
 												onKeyDown={(e) => {
 													if (e.key === "Enter" || e.key === " ") {
+														e.preventDefault();
 														e.stopPropagation();
-														const current = favoriteIntervals();
-														if (current.includes(opt.value)) {
-															setFavoriteIntervals(
-																current.filter((i) => i !== opt.value),
-															);
-														} else {
-															setFavoriteIntervals([...current, opt.value]);
-														}
+														toggleFavoriteInterval(opt.value);
 													}
 												}}
 												aria-label={
@@ -2522,7 +2917,7 @@ export default function BTCChart() {
 													<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
 												</svg>
 											</button>
-											<span>{opt.label.toUpperCase()}</span>
+											<span>{opt.label}</span>
 										</div>
 									)}
 								</For>
@@ -2625,7 +3020,10 @@ export default function BTCChart() {
 					<div class="relative flex items-center gap-2 px-3 py-1.5 border-r border-white/5 mr-2">
 						<button
 							type="button"
-							onClick={() => setShowAssetMenu(!showAssetMenu())}
+							onClick={() => {
+								if (showAssetMenu()) closeAssetMenu();
+								else setShowAssetMenu(true);
+							}}
 							class="flex items-center gap-1.5 text-xs font-black text-white hover:text-indigo-400"
 						>
 							{activeAsset().symbol}/USDC <IconChevronDown />
@@ -2633,15 +3031,9 @@ export default function BTCChart() {
 						<Show when={showAssetMenu() && !isCompact()}>
 							<div
 								class="fixed inset-0 z-40"
-								onClick={() => {
-									setShowAssetMenu(false);
-									setAssetSearchQuery("");
-								}}
+								onClick={closeAssetMenu}
 								onKeyDown={(e) => {
-									if (e.key === "Escape") {
-										setShowAssetMenu(false);
-										setAssetSearchQuery("");
-									}
+									if (e.key === "Escape") closeAssetMenu();
 								}}
 								tabindex={-1}
 								role="button"
@@ -2658,7 +3050,7 @@ export default function BTCChart() {
 										autofocus
 									/>
 								</div>
-								<div class="max-h-80 overflow-y-auto no-scrollbar py-1">
+								<div class="max-h-80 overflow-y-auto overscroll-contain no-scrollbar py-1">
 									<Show
 										when={!assetSearchQuery() && favoriteAssetRows().length > 0}
 									>
@@ -2669,58 +3061,12 @@ export default function BTCChart() {
 												viewBox="0 0 20 20"
 											>
 												<title>Favorites</title>
-												<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
+												<path d={STAR_PATH} />
 											</svg>
 											Favorites
 										</div>
 										<For each={favoriteAssetRows()}>
-											{(asset) => (
-												<button
-													type="button"
-													class={[
-														"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
-														activeAsset().symbol === asset.symbol
-															? "border-indigo-500 bg-white/5 text-white"
-															: "border-transparent text-slate-400",
-													]}
-													onClick={() => {
-														setActiveAsset(asset);
-														setShowAssetMenu(false);
-														setAssetSearchQuery("");
-													}}
-												>
-													<div class="flex items-center gap-2">
-														<span
-															class={
-																activeAsset().symbol === asset.symbol
-																	? "text-white"
-																	: "text-slate-200"
-															}
-														>
-															{asset.symbol}
-														</span>
-														<span class="text-slate-500">/USDC</span>
-													</div>
-													<div
-														onClick={(e) => {
-															e.stopPropagation();
-															toggleFavorite(asset.symbol);
-														}}
-														class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
-														role="button"
-														tabindex={0}
-													>
-														<svg
-															class="w-3.5 h-3.5 text-amber-400"
-															fill="currentColor"
-															viewBox="0 0 20 20"
-														>
-															<title>Remove from favorites</title>
-															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-														</svg>
-													</div>
-												</button>
-											)}
+											{(asset) => renderFavoriteAssetRow(asset)}
 										</For>
 									</Show>
 									<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
@@ -2730,7 +3076,7 @@ export default function BTCChart() {
 											viewBox="0 0 20 20"
 											stroke="currentColor"
 										>
-											<title>All assets</title>
+											<title>Spot pairs</title>
 											<path
 												stroke-linecap="round"
 												stroke-linejoin="round"
@@ -2738,70 +3084,10 @@ export default function BTCChart() {
 												d="M3.055 11H5a2 2 0 012 2v1a2 2 0 002 2 2 2 0 012 2v2.945M8 3.935V5.5A2.5 2.5 0 0010.5 8h.5a2 2 0 012 2 2 2 0 104 0 2 2 0 012-2h1.064M15 20.488V18a2 2 0 012-2h3.064M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
 											/>
 										</svg>
-										All Assets
+										Spot Pairs
 									</div>
 									<For each={visibleAssets()}>
-										{(asset) => (
-											<button
-												type="button"
-												class={[
-													"w-full text-left px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between transition-colors border-l-2",
-													activeAsset().symbol === asset.symbol
-														? "border-indigo-500 bg-white/5 text-white"
-														: "border-transparent text-slate-400",
-												]}
-												onClick={() => {
-													setActiveAsset(asset);
-													setShowAssetMenu(false);
-													setAssetSearchQuery("");
-												}}
-											>
-												<div class="flex items-center gap-2">
-													<span
-														class={
-															activeAsset().symbol === asset.symbol
-																? "text-white"
-																: "text-slate-200"
-														}
-													>
-														{asset.symbol}
-													</span>
-													<span class="text-slate-500">/USDC</span>
-												</div>
-												<div class="flex items-center gap-1">
-													<span class="font-mono text-[9px] opacity-40 shrink-0 uppercase">
-														{asset.name}
-													</span>
-													<div
-														onClick={(e) => {
-															e.stopPropagation();
-															toggleFavorite(asset.symbol);
-														}}
-														class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
-														role="button"
-														tabindex={0}
-													>
-														<svg
-															class={[
-																"w-3.5 h-3.5",
-																getFavoriteAssets().includes(asset.symbol)
-																	? "text-amber-400"
-																	: "text-slate-600 hover:text-slate-400",
-															]}
-															fill="currentColor"
-															viewBox="0 0 20 20"
-														>
-															<title>
-																{getFavoriteAssets().includes(asset.symbol)
-																	? "Remove from favorites"
-																	: "Add to favorites"}
-															</title>
-															<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" />
-														</svg>
-													</div>
-												</div>
-											</button>
-										)}
+										{(asset) => renderSpotPairRow(asset)}
 									</For>
 								</div>
 							</div>
@@ -2813,12 +3099,13 @@ export default function BTCChart() {
 
 					{/* Time Intervals - favorites shown directly + dropdown */}
 					<div class="flex items-center gap-1 mr-4">
-						<For each={favoriteIntervals()}>
+						<For each={sortedFavoriteIntervals()}>
 							{(fav) => {
 								const opt = intervals.find((i) => i.value === fav);
 								return opt ? (
 									<button
 										type="button"
+										data-favorite-interval={opt.value}
 										class={[
 											"px-2 py-1 text-[11px] font-bold rounded-md transition-colors",
 											interval() === opt.value
@@ -2827,7 +3114,7 @@ export default function BTCChart() {
 										]}
 										onClick={() => setInterval(opt.value)}
 									>
-										{opt.label.toUpperCase()}
+										{opt.label}
 									</button>
 								) : null;
 							}}
@@ -2859,6 +3146,7 @@ export default function BTCChart() {
 									<For each={intervals}>
 										{(opt) => (
 											<div
+												data-interval-option={opt.value}
 												class="w-full flex items-center gap-2 px-3 py-2 text-[11px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
 												onClick={() => {
 													setInterval(opt.value);
@@ -2878,26 +3166,13 @@ export default function BTCChart() {
 													class="p-0.5"
 													onClick={(e) => {
 														e.stopPropagation();
-														const current = favoriteIntervals();
-														if (current.includes(opt.value)) {
-															setFavoriteIntervals(
-																current.filter((i) => i !== opt.value),
-															);
-														} else {
-															setFavoriteIntervals([...current, opt.value]);
-														}
+														toggleFavoriteInterval(opt.value);
 													}}
 													onKeyDown={(e) => {
 														if (e.key === "Enter" || e.key === " ") {
+															e.preventDefault();
 															e.stopPropagation();
-															const current = favoriteIntervals();
-															if (current.includes(opt.value)) {
-																setFavoriteIntervals(
-																	current.filter((i) => i !== opt.value),
-																);
-															} else {
-																setFavoriteIntervals([...current, opt.value]);
-															}
+															toggleFavoriteInterval(opt.value);
 														}
 													}}
 													aria-label={
@@ -2924,7 +3199,7 @@ export default function BTCChart() {
 														<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
 													</svg>
 												</button>
-												<span>{opt.label.toUpperCase()}</span>
+												<span>{opt.label}</span>
 											</div>
 										)}
 									</For>
@@ -3164,6 +3439,18 @@ export default function BTCChart() {
 					</Show>
 				</div>
 			</div>
+
+			<Show when={favoriteToast()}>
+				{(message) => (
+					<div
+						role="alert"
+						data-testid="favorite-save-error"
+						class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-md border border-rose-500/40 bg-[#1a1016]/95 px-3 py-2 text-[11px] font-bold text-rose-200 shadow-2xl"
+					>
+						{message()}
+					</div>
+				)}
+			</Show>
 		</div>
 	);
 }

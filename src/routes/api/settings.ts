@@ -24,6 +24,9 @@ export const GET: APIHandler = async () => {
 			favoriteIntervals: settings[0].favoriteIntervals
 				? JSON.parse(settings[0].favoriteIntervals)
 				: ["4h"],
+			favoriteAssets: settings[0].favoriteAssets
+				? JSON.parse(settings[0].favoriteAssets)
+				: null,
 			indicators: settings[0].indicators
 				? JSON.parse(settings[0].indicators)
 				: null,
@@ -49,6 +52,7 @@ export const POST: APIHandler = async ({ request }) => {
 		const {
 			interval,
 			favoriteIntervals,
+			favoriteAssets,
 			indicators,
 			indicatorHeights,
 			accountBalance,
@@ -67,6 +71,11 @@ export const POST: APIHandler = async ({ request }) => {
 		}
 		if (favoriteIntervals && Array.isArray(favoriteIntervals)) {
 			updateData.favoriteIntervals = JSON.stringify(favoriteIntervals);
+		}
+		if (favoriteAssets && Array.isArray(favoriteAssets)) {
+			updateData.favoriteAssets = JSON.stringify(
+				favoriteAssets.filter((symbol: unknown) => typeof symbol === "string"),
+			);
 		}
 		if (indicators) {
 			updateData.indicators = JSON.stringify(indicators);
