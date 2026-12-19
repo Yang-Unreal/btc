@@ -166,4 +166,135 @@ describe("/api/history upstream resilience", () => {
 		expect(await second.json()).toEqual([]);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
+
+	it("uses a short TTL for latest windows and keeps closed pagination cached for 5 minutes", async () => {
+		let now = Date.UTC(2026, 0, 1, 12, 0, 0);
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const latestRows = makeRows(2000);
+		const fetchMock = vi.fn(async () => jsonResponse(latestRows));
+		vi.stubGlobal("fetch", fetchMock);
+
+		const liveFirst = await callHistory(
+			"interval=4h&currency=USD&symbol=TTLLIVE",
+		);
+		expect(liveFirst.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const liveCached = await callHistory(
+			"interval=4h&currency=USD&symbol=TTLLIVE",
+		);
+		expect(liveCached.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		now += 20_000; // beyond the 12s live TTL
+		const liveExpired = await callHistory(
+			"interval=4h&currency=USD&symbol=TTLLIVE",
+		);
+		expect(liveExpired.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+
+		const endMs = Date.UTC(2025, 0, 1, 0, 0, 0);
+		const endSec = Math.floor(endMs / 1000);
+		const pageRows = makeRows(50, endSec - 60 * 14_400);
+		fetchMock.mockImplementation(async () => jsonResponse(pageRows));
+		const pageFirst = await callHistory(
+			`interval=4h&symbol=TTLPAGE&to=${endMs}`,
+		);
+		expect(pageFirst.status).toBe(200);
+		expect(await pageFirst.json()).toHaveLength(50);
+		const callsAfterPage = fetchMock.mock.calls.length;
+
+		now += 60_000; // still inside the 5-minute pagination cache
+		const pageCached = await callHistory(
+			`interval=4h&symbol=TTLPAGE&to=${endMs}`,
+		);
+		expect(pageCached.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(callsAfterPage);
+
+		now += 5 * 60_000; // beyond the 5-minute pagination TTL
+		const pageExpired = await callHistory(
+			`interval=4h&symbol=TTLPAGE&to=${endMs}`,
+		);
+		expect(pageExpired.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(callsAfterPage + 1);
+	});
+
+	it("marks stale live fallback with a header and rejects it past the max age", async () => {
+		let now = Date.UTC(2026, 0, 1, 12, 0, 0);
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const rows = makeRows(2000);
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(jsonResponse(rows))
+			.mockImplementation(async () => jsonResponse({ error: "down" }, 503));
+		vi.stubGlobal("fetch", fetchMock);
+
+		const fresh = await callHistory("interval=4h&symbol=STALELIVE");
+		expect(fresh.status).toBe(200);
+		expect(fresh.headers.get("X-History-Stale")).toBe("0");
+
+		now += 30_000; // beyond fresh TTL, inside stale max age
+		const stale = await callHistory("interval=4h&symbol=STALELIVE");
+		expect(stale.status).toBe(200);
+		expect(stale.headers.get("X-History-Stale")).toBe("1");
+		expect(
+			Number(stale.headers.get("X-History-Age-Ms")),
+		).toBeGreaterThanOrEqual(30_000);
+		expect(await stale.json()).toHaveLength(2000);
+
+		now += 3 * 60_000; // total stale age exceeds the live max age
+		const expired = await callHistory("interval=4h&symbol=STALELIVE");
+		expect(expired.status).toBe(502);
+		expect(expired.headers.get("X-History-Stale")).toBeNull();
+	});
+
+	it("bounds stale fallback for closed pagination pages", async () => {
+		let now = Date.UTC(2026, 0, 1, 12, 0, 0);
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const endMs = Date.UTC(2025, 0, 1, 0, 0, 0);
+		const endSec = Math.floor(endMs / 1000);
+		const pageRows = makeRows(20, endSec - 30 * 14_400);
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(jsonResponse(pageRows))
+			.mockImplementation(async () => jsonResponse({ error: "down" }, 503));
+		vi.stubGlobal("fetch", fetchMock);
+
+		const first = await callHistory(`interval=4h&symbol=STALEPAGE&to=${endMs}`);
+		expect(first.status).toBe(200);
+
+		now += 6 * 60_000; // beyond 5m page TTL, inside the stale max age
+		const stale = await callHistory(`interval=4h&symbol=STALEPAGE&to=${endMs}`);
+		expect(stale.status).toBe(200);
+		expect(stale.headers.get("X-History-Stale")).toBe("1");
+
+		now += 25 * 60_000; // total stale age exceeds the 30m cap
+		const expired = await callHistory(
+			`interval=4h&symbol=STALEPAGE&to=${endMs}`,
+		);
+		expect(expired.status).toBe(502);
+	});
+
+	it("returns only the requested recent tail and caches it with the short live TTL", async () => {
+		let now = Date.UTC(2026, 0, 1, 12, 0, 0);
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const rows = makeRows(500, Math.floor(now / 1000) - 500 * 14_400);
+		const fetchMock = vi.fn(async () => jsonResponse(rows));
+		vi.stubGlobal("fetch", fetchMock);
+
+		const res = await callHistory("interval=4h&symbol=TAILTEST&tail=25");
+		expect(res.status).toBe(200);
+		expect(res.headers.get("X-History-Stale")).toBe("0");
+		const data = (await res.json()) as number[][];
+		expect(data).toHaveLength(25);
+		expect(data[0][0]).toBe(Math.floor(rows[rows.length - 25].t / 1000));
+		expect(data[24][0]).toBe(Math.floor(rows[rows.length - 1].t / 1000));
+
+		await callHistory("interval=4h&symbol=TAILTEST&tail=25");
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		now += 20_000;
+		await callHistory("interval=4h&symbol=TAILTEST&tail=25");
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
 });

@@ -16,8 +16,6 @@ import {
 	createSignal,
 	Errored,
 	For,
-	isPending,
-	Loading,
 	onSettled,
 	Show,
 	untrack,
@@ -125,8 +123,11 @@ const closeSocketQuietly = (socket: WebSocket | undefined) => {
 	}
 };
 
-const HISTORY_CACHE_TTL_MS = 5 * 60 * 1000;
+// Latest-window snapshots contain an in-progress candle. Keep the client copy
+// short and still validate the time bucket before reusing it.
+const HISTORY_CACHE_TTL_MS = 12 * 1000;
 const HISTORY_CACHE_MAX_ENTRIES = 12;
+const TAIL_SYNC_BARS = 200;
 const HISTORY_RETRY_DELAY_MS = 350;
 const HISTORY_MAX_ATTEMPTS = 2;
 const HISTORY_REQUEST_TIMEOUT_MS = 20_000;
@@ -136,8 +137,64 @@ type HistoryLoadResult =
 	| { status: "ready"; data: BTCData[] }
 	| { status: "error"; message: string };
 
+type HistoryFetchResult = {
+	data: BTCData[];
+	stale: boolean;
+};
+
 const cloneCandles = (data: readonly BTCData[]): BTCData[] =>
 	data.map((candle) => ({ ...candle }));
+
+const sameCandle = (a: BTCData, b: BTCData) =>
+	a.open === b.open &&
+	a.high === b.high &&
+	a.low === b.low &&
+	a.close === b.close &&
+	(a.volume ?? 0) === (b.volume ?? 0);
+
+/**
+ * Merge a REST tail refresh into local candles. REST rows win for older bars
+ * (correcting stale snapshot closes and inserting gaps); a live WS update on
+ * the last bar is kept when it arrived while the request was in flight.
+ */
+const mergeTailCandles = (
+	local: readonly BTCData[],
+	incoming: readonly BTCData[],
+	preferLocalLast: boolean,
+): BTCData[] | null => {
+	if (incoming.length === 0) return null;
+	if (local.length === 0) {
+		return [...incoming].sort(
+			(a, b) => (a.time as number) - (b.time as number),
+		);
+	}
+	const localByTime = new Map<number, BTCData>();
+	for (const candle of local) {
+		localByTime.set(candle.time as number, candle);
+	}
+	const localLastTime = local[local.length - 1].time as number;
+	const merged = new Map<number, BTCData>();
+	for (const candle of local) {
+		merged.set(candle.time as number, candle);
+	}
+	let changed = false;
+	for (const candle of incoming) {
+		const t = candle.time as number;
+		if (preferLocalLast && t === localLastTime) continue;
+		const existing = localByTime.get(t);
+		if (!existing) {
+			merged.set(t, candle);
+			changed = true;
+		} else if (!sameCandle(existing, candle)) {
+			merged.set(t, candle);
+			changed = true;
+		}
+	}
+	if (!changed) return null;
+	return [...merged.values()].sort(
+		(a, b) => (a.time as number) - (b.time as number),
+	);
+};
 
 const createAbortError = () => new DOMException("Aborted", "AbortError");
 
@@ -195,6 +252,14 @@ const readHistoryCache = (key: string) => {
 	return entry;
 };
 
+const trimHistoryCache = () => {
+	while (historyCache.size > HISTORY_CACHE_MAX_ENTRIES) {
+		const oldest = historyCache.keys().next().value;
+		if (oldest === undefined) break;
+		historyCache.delete(oldest);
+	}
+};
+
 const writeHistoryCache = (key: string, data: BTCData[]) => {
 	// Never cache failures or empty responses; the stored snapshot is cloned
 	// so live WebSocket mutations of `btcData` cannot corrupt the cache.
@@ -202,11 +267,22 @@ const writeHistoryCache = (key: string, data: BTCData[]) => {
 	const snapshot = cloneCandles(data);
 	historyCache.delete(key);
 	historyCache.set(key, { data: snapshot, timestamp: Date.now() });
-	while (historyCache.size > HISTORY_CACHE_MAX_ENTRIES) {
-		const oldest = historyCache.keys().next().value;
-		if (oldest === undefined) break;
-		historyCache.delete(oldest);
+	trimHistoryCache();
+};
+
+const refreshHistoryCacheTail = (key: string, incoming: BTCData[]) => {
+	const entry = historyCache.get(key);
+	if (!entry || !Array.isArray(entry.data) || entry.data.length === 0) {
+		return;
 	}
+	const merged = mergeTailCandles(entry.data, incoming, false);
+	if (!merged) return;
+	historyCache.delete(key);
+	historyCache.set(key, {
+		data: cloneCandles(merged),
+		timestamp: Date.now(),
+	});
+	trimHistoryCache();
 };
 
 const IconPulse = () => (
@@ -273,6 +349,8 @@ export default function BTCChart() {
 	let wsCurrentChartInterval: Interval = "4h";
 	let lastPriceUpdate = 0;
 	let lastRenderedTs = 0;
+	let lastLiveBarTs = 0;
+	let wsUpdateSeq = 0;
 
 	// Live candle stream is kept in a plain array: every existing reader used
 	// untrack(btcData()), so the signal only caused a full 3000-item copy per tick.
@@ -281,6 +359,9 @@ export default function BTCChart() {
 	// pagination responses and socket callbacks can be dropped.
 	let dataGeneration = 0;
 	let loadMoreAbort: AbortController | undefined;
+	let tailSyncAbort: AbortController | undefined;
+	let tailSyncInFlight = false;
+	let tailSyncPending = false;
 	let legendHoveredTime: number | null = null;
 	let indicatorRafId: number | null = null;
 	let errorScope: "history" | "pagination" = "history";
@@ -645,9 +726,9 @@ export default function BTCChart() {
 		"4h": 14400,
 		"12h": 43200,
 		"1d": 86400,
+		"3d": 259200,
 		"1w": 604800,
 		"1M": 0,
-		"3d": 0,
 	};
 
 	const isCandleClosed = (
@@ -674,6 +755,54 @@ export default function BTCChart() {
 		const intervalSeconds = INTERVAL_SECONDS[intervalValue];
 		if (!intervalSeconds) return true;
 		return now >= (candleTime + intervalSeconds) * 1000;
+	};
+
+	const isCacheWithinCurrentBucket = (
+		intervalValue: Interval,
+		lastCandleTs: number,
+		now = Date.now(),
+	) => {
+		let bucketStart: number;
+		if (intervalValue === "1M") {
+			const date = new Date(now);
+			bucketStart = Math.floor(
+				Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) / 1000,
+			);
+		} else if (intervalValue === "1w") {
+			const date = new Date(now);
+			const day = date.getUTCDay();
+			const diff = day === 0 ? 6 : day - 1;
+			bucketStart = Math.floor(
+				Date.UTC(
+					date.getUTCFullYear(),
+					date.getUTCMonth(),
+					date.getUTCDate() - diff,
+				) / 1000,
+			);
+		} else {
+			const intervalSeconds = INTERVAL_SECONDS[intervalValue];
+			if (!intervalSeconds) return true;
+			bucketStart = Math.floor(now / 1000 / intervalSeconds) * intervalSeconds;
+		}
+		return lastCandleTs >= bucketStart;
+	};
+
+	const hasCandleGap = (
+		previousTs: number,
+		nextTs: number,
+		intervalValue: Interval,
+	) => {
+		if (nextTs <= previousTs) return false;
+		if (intervalValue === "1M") {
+			const date = new Date(previousTs * 1000);
+			const expectedNext = Math.floor(
+				Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) / 1000,
+			);
+			return nextTs > expectedNext;
+		}
+		const intervalSeconds = INTERVAL_SECONDS[intervalValue];
+		if (!intervalSeconds) return false;
+		return nextTs - previousTs > intervalSeconds;
 	};
 
 	/**
@@ -772,12 +901,19 @@ export default function BTCChart() {
 		activeInterval: Interval,
 		currency: string,
 		assetSymbol: string,
-		toTimestamp?: number,
-		signal?: AbortSignal,
-	): Promise<BTCData[]> => {
+		options: {
+			toTimestamp?: number;
+			signal?: AbortSignal;
+			tail?: number;
+		} = {},
+	): Promise<HistoryFetchResult> => {
+		const { toTimestamp, signal, tail } = options;
 		let url = `/api/history?interval=${activeInterval}&currency=${currency}&symbol=${assetSymbol}`;
 		if (toTimestamp) {
 			url += `&to=${toTimestamp}`;
+		}
+		if (tail) {
+			url += `&tail=${tail}`;
 		}
 
 		const controller = new AbortController();
@@ -850,9 +986,11 @@ export default function BTCChart() {
 				}
 			}
 
-			return mappedData.sort(
+			const stale = response.headers.get("X-History-Stale") === "1";
+			mappedData.sort(
 				(a: BTCData, b: BTCData) => (a.time as number) - (b.time as number),
 			);
+			return { data: mappedData, stale };
 		} catch (err) {
 			if (signal?.aborted) throw createAbortError();
 			if (timedOut) {
@@ -871,23 +1009,22 @@ export default function BTCChart() {
 		assetSymbol: string,
 		toTimestamp: number | undefined,
 		signal: AbortSignal,
-	): Promise<BTCData[]> => {
+	): Promise<HistoryFetchResult> => {
 		let lastError: unknown;
 		for (let attempt = 0; attempt < HISTORY_MAX_ATTEMPTS; attempt++) {
 			try {
-				const data = await fetchHistoricalData(
+				const result = await fetchHistoricalData(
 					activeInterval,
 					"USD",
 					assetSymbol,
-					toTimestamp,
-					signal,
+					{ toTimestamp, signal },
 				);
 				// Initial loads must produce candles; an empty page is a
 				// transient failure, never a valid blank chart.
-				if (toTimestamp === undefined && data.length === 0) {
+				if (toTimestamp === undefined && result.data.length === 0) {
 					throw new Error(`No market data returned for ${assetSymbol}`);
 				}
-				return data;
+				return result;
 			} catch (err) {
 				if (signal.aborted) throw createAbortError();
 				lastError = err;
@@ -931,12 +1068,13 @@ export default function BTCChart() {
 		loadingMoreRef = true;
 		setIsLoadingMore(true);
 		try {
-			const olderData = await fetchHistoryWithRetry(
+			const olderResult = await fetchHistoryWithRetry(
 				targetInterval,
 				hlSymbol,
 				earliestTimeMs,
 				controller.signal,
 			);
+			const olderData = olderResult.data;
 
 			// Symbol/interval changed while paging: discard the stale response.
 			if (controller.signal.aborted || generation !== dataGeneration) {
@@ -1024,6 +1162,118 @@ export default function BTCChart() {
 		liveFlushMode = null;
 	};
 
+	const cancelTailSync = () => {
+		const controller = tailSyncAbort;
+		tailSyncAbort = undefined;
+		tailSyncInFlight = false;
+		tailSyncPending = false;
+		controller?.abort();
+	};
+
+	// --- Tail history recovery (WS reconnect / gap / stale snapshot) ---
+	const syncHistoryTail = async () => {
+		if (disposed) return;
+		if (tailSyncInFlight) {
+			tailSyncPending = true;
+			return;
+		}
+		const targetSymbol = lastLoadedSymbol;
+		const targetInterval = lastLoadedInterval;
+		if (!targetSymbol || !targetInterval) return;
+		const currentAsset = untrack(() => activeAsset());
+		if (
+			currentAsset.symbol !== targetSymbol ||
+			untrack(() => interval()) !== targetInterval
+		) {
+			return;
+		}
+		const hlSymbol = currentAsset.hlSymbol || currentAsset.symbol;
+		const generation = dataGeneration;
+		const wsSeqAtStart = wsUpdateSeq;
+		const controller = new AbortController();
+		tailSyncAbort = controller;
+		tailSyncInFlight = true;
+		try {
+			const result = await fetchHistoricalData(
+				targetInterval,
+				"USD",
+				hlSymbol,
+				{
+					signal: controller.signal,
+					tail: TAIL_SYNC_BARS,
+				},
+			);
+			if (
+				controller.signal.aborted ||
+				disposed ||
+				generation !== dataGeneration ||
+				result.stale ||
+				result.data.length === 0
+			) {
+				return;
+			}
+			if (
+				lastLoadedSymbol !== targetSymbol ||
+				lastLoadedInterval !== targetInterval ||
+				untrack(() => activeAsset().symbol) !== targetSymbol ||
+				untrack(() => interval()) !== targetInterval ||
+				!candlestickSeries ||
+				btcData.length === 0
+			) {
+				return;
+			}
+			const merged = mergeTailCandles(
+				btcData,
+				result.data,
+				wsUpdateSeq !== wsSeqAtStart,
+			);
+			if (!merged) return;
+
+			// series.update() cannot modify an older bar: rebuild the series via
+			// setData and keep the user's current logical viewport stable.
+			const timeScale = chart?.timeScale();
+			const visibleRange = timeScale?.getVisibleLogicalRange();
+			candlestickSeries.setData(merged);
+			if (volumeSeries) {
+				volumeSeries.setData(
+					merged.map((d) => ({
+						time: d.time,
+						value: d.volume || 0,
+						color:
+							d.close >= d.open
+								? "rgba(0, 243, 171, 0.5)"
+								: "rgba(241, 45, 89, 0.5)",
+					})),
+				);
+			}
+			btcData = merged;
+			lastRenderedTs = merged[merged.length - 1].time as number;
+			if (
+				timeScale &&
+				visibleRange &&
+				Number.isFinite(visibleRange.from) &&
+				Number.isFinite(visibleRange.to)
+			) {
+				timeScale.setVisibleLogicalRange(visibleRange);
+			}
+			refreshHistoryCacheTail(`${targetInterval}:${targetSymbol}`, result.data);
+			syncAllIndicators();
+			updateLegendToLatest(merged);
+		} catch (err) {
+			if (controller.signal.aborted || isAbortError(err)) return;
+			// Tail recovery is best effort: keep the live stream running.
+		} finally {
+			if (tailSyncAbort === controller) {
+				tailSyncAbort = undefined;
+				tailSyncInFlight = false;
+				if (tailSyncPending && !disposed) {
+					tailSyncPending = false;
+					void syncHistoryTail();
+				}
+			}
+		}
+	};
+
 	// --- Hyperliquid WebSocket Connection ---
 	const clearWsReconnect = () => {
 		if (wsReconnectTimer === undefined) return;
@@ -1043,6 +1293,7 @@ export default function BTCChart() {
 		wsCurrentInterval = "";
 		wsCurrentChartInterval = "4h";
 		setWsConnected(false);
+		cancelTailSync();
 		closeSocketQuietly(socket);
 	};
 
@@ -1066,13 +1317,14 @@ export default function BTCChart() {
 			) {
 				return;
 			}
-			connectWebSocket(currentInterval, currentAsset);
+			connectWebSocket(currentInterval, currentAsset, true);
 		}, delay);
 	};
 
 	const connectWebSocket = (
 		activeInterval: Interval,
 		assetConfig: AssetConfig,
+		isReconnect = false,
 	) => {
 		if (disposed) return;
 		const coin = assetConfig.hlSymbol || assetConfig.symbol;
@@ -1108,6 +1360,7 @@ export default function BTCChart() {
 			return;
 		}
 
+		if (!isReconnect) wsReconnectAttempt = 0;
 		clearWsReconnect();
 		if (wsPingInterval !== undefined) {
 			window.clearInterval(wsPingInterval);
@@ -1148,6 +1401,10 @@ export default function BTCChart() {
 				if (socket.readyState === WebSocket.OPEN)
 					socket.send(JSON.stringify({ method: "ping" }));
 			}, 30_000);
+			if (isReconnect) {
+				// Backfill closes/gaps missed while the socket was down.
+				void syncHistoryTail();
+			}
 		};
 
 		socket.onclose = () => {
@@ -1220,6 +1477,7 @@ export default function BTCChart() {
 								? (btcData[btcData.length - 1].time as number)
 								: 0;
 					let appended = false;
+					let tailSyncNeeded = false;
 
 					for (const candle of candles) {
 						if (candle.s !== coin) continue;
@@ -1253,6 +1511,16 @@ export default function BTCChart() {
 						// Series.update can only move forward or update the last bar;
 						// older/out-of-order WS messages are dropped safely.
 						if (ts < lastKnownTs) continue;
+						if (ts > lastKnownTs && lastKnownTs > 0) {
+							if (hasCandleGap(lastKnownTs, ts, chartInterval)) {
+								tailSyncNeeded = true;
+							}
+							// The previous bar came from a history snapshot rather than
+							// live WS ticks: refresh its final close via a tail sync.
+							if (lastKnownTs !== lastLiveBarTs) {
+								tailSyncNeeded = true;
+							}
+						}
 
 						let newData: BTCData = {
 							time: ts,
@@ -1312,6 +1580,8 @@ export default function BTCChart() {
 							throw err;
 						}
 						lastSubVols.set(subTs, currentSubVol);
+						wsUpdateSeq += 1;
+						lastLiveBarTs = newData.time as number;
 
 						// Mutate the plain array in place: no 3000-item copy per tick.
 						const last = btcData[btcData.length - 1];
@@ -1327,6 +1597,9 @@ export default function BTCChart() {
 
 					// One batched legend/SR color pass per frame instead of per message.
 					if (appended) scheduleLiveUpdate();
+					// Gap fill / stale-close repair must use setData (never update on
+					// an older bar); run it outside the WS message loop.
+					if (tailSyncNeeded) void syncHistoryTail();
 				}
 			} catch (err) {
 				console.error("WebSocket message error:", err);
@@ -1407,57 +1680,111 @@ export default function BTCChart() {
 		syncSRChannels(currentData);
 	};
 
-	// --- History Memo with 5-minute TTL Cache (replaces @tanstack/solid-query) ---
+	// --- History loading with short live TTL + bucket validation ---
+	type HistorySnapshot = {
+		iv: Interval;
+		asset: AssetConfig;
+		result: HistoryLoadResult;
+	};
+	const [historyState, setHistoryState] = createSignal<HistorySnapshot | null>(
+		null,
+	);
+	const [historyLoading, setHistoryLoading] = createSignal(true);
 	let historyAbort: AbortController | undefined;
-	const historyMemo = createMemo(() => {
-		historyRetry();
-		const iv = interval();
-		const asset = activeAsset();
-		if (!settingsReady()) {
-			// First visit, no snapshot: wait for the saved interval instead of
-			// loading history with the default and resetting right after. The
-			// promise never settles because the memo is replaced the moment
-			// `settingsReady` flips, which is guaranteed in a `finally`.
-			return new Promise<HistoryLoadResult>(() => {});
-		}
-		const hlSym = asset.hlSymbol || asset.symbol;
-		const cacheKey = `${iv}:${asset.symbol}`;
-		// A new market was selected: cancel the previous in-flight request so rapid
-		// switching cannot pile up upstream fetches.
-		historyAbort?.abort();
-		historyAbort = undefined;
-		const cached = readHistoryCache(cacheKey);
-		if (cached && Date.now() - cached.timestamp < HISTORY_CACHE_TTL_MS) {
-			return Promise.resolve({
-				status: "ready",
-				data: cached.data,
-			} satisfies HistoryLoadResult);
-		}
-		const controller = new AbortController();
-		historyAbort = controller;
-		const targetSymbol = asset.symbol;
-		return fetchHistoryWithRetry(iv, hlSym, undefined, controller.signal)
-			.then((data) => {
-				if (data.length === 0) {
-					return {
-						status: "error",
-						message: `No market data was returned for ${targetSymbol}. Please retry.`,
-					} satisfies HistoryLoadResult;
+	let historyLoadGeneration = 0;
+	createEffect(
+		() => ({
+			ready: settingsReady(),
+			iv: interval(),
+			asset: activeAsset(),
+			retry: historyRetry(),
+		}),
+		({ ready, iv, asset }) => {
+			if (!ready) return;
+			const generation = ++historyLoadGeneration;
+			historyAbort?.abort();
+			historyAbort = undefined;
+			setHistoryLoading(true);
+
+			const hlSym = asset.hlSymbol || asset.symbol;
+			const cacheKey = `${iv}:${asset.symbol}`;
+			const cached = readHistoryCache(cacheKey);
+			if (cached && Date.now() - cached.timestamp < HISTORY_CACHE_TTL_MS) {
+				const cachedLast = cached.data[cached.data.length - 1];
+				if (
+					cachedLast &&
+					isCacheWithinCurrentBucket(iv, cachedLast.time as number)
+				) {
+					setHistoryState({
+						iv,
+						asset,
+						result: { status: "ready", data: cached.data },
+					});
+					setHistoryLoading(false);
+					return;
 				}
-				writeHistoryCache(cacheKey, data);
-				return { status: "ready", data } satisfies HistoryLoadResult;
-			})
-			.catch((err) => {
-				if (controller.signal.aborted || isAbortError(err)) {
-					// Superseded by a newer request or unmount: never resolve stale work.
-					return new Promise<HistoryLoadResult>(() => {});
+			}
+			if (cached) historyCache.delete(cacheKey);
+
+			const controller = new AbortController();
+			historyAbort = controller;
+			void fetchHistoryWithRetry(iv, hlSym, undefined, controller.signal)
+				.then((result) => {
+					if (
+						controller.signal.aborted ||
+						generation !== historyLoadGeneration
+					) {
+						return;
+					}
+					const data = result.data;
+					if (data.length === 0) {
+						setHistoryState({
+							iv,
+							asset,
+							result: {
+								status: "error",
+								message: `No market data was returned for ${asset.symbol}. Please retry.`,
+							},
+						});
+						setHistoryLoading(false);
+						return;
+					}
+					// A stale fallback must not be promoted into a fresh client cache.
+					if (!result.stale) writeHistoryCache(cacheKey, data);
+					setHistoryState({
+						iv,
+						asset,
+						result: { status: "ready", data },
+					});
+					setHistoryLoading(false);
+				})
+				.catch((err) => {
+					if (
+						controller.signal.aborted ||
+						generation !== historyLoadGeneration ||
+						isAbortError(err)
+					) {
+						return;
+					}
+					setHistoryState({
+						iv,
+						asset,
+						result: {
+							status: "error",
+							message: describeHistoryError(err, asset.symbol),
+						},
+					});
+					setHistoryLoading(false);
+				});
+
+			return () => {
+				if (historyAbort === controller) {
+					historyAbort = undefined;
 				}
-				return {
-					status: "error",
-					message: describeHistoryError(err, targetSymbol),
-				} satisfies HistoryLoadResult;
-			});
-	});
+				controller.abort();
+			};
+		},
+	);
 
 	// Invalidate stale pagination/pre-render work immediately when the target
 	// market or interval changes, even while the new history is still in flight.
@@ -1466,6 +1793,7 @@ export default function BTCChart() {
 		({ symbol, iv }) => {
 			if (symbol === lastLoadedSymbol && iv === lastLoadedInterval) return;
 			dataGeneration += 1;
+			cancelTailSync();
 			loadMoreAbort?.abort();
 			loadMoreAbort = undefined;
 			loadingMoreRef = false;
@@ -1514,19 +1842,18 @@ export default function BTCChart() {
 		},
 	);
 
-	// Bridge component mounted under <Loading> so the Canvas container never unmounts
+	// Bridge component mounted outside the async read so the Canvas container never unmounts
 	const HistoryBridge = () => {
 		createEffect(
 			() => {
 				const ready = chartReady();
-				const iv = interval();
-				const asset = activeAsset();
-				const history = historyMemo();
-				return { ready, iv, asset, history };
+				const snapshot = historyState();
+				return { ready, snapshot };
 			},
 			{
-				effect: ({ ready, iv, asset, history }) => {
-					if (!ready || !candlestickSeries) return;
+				effect: ({ ready, snapshot }) => {
+					if (!ready || !candlestickSeries || !snapshot) return;
+					const { iv, asset, result: history } = snapshot;
 
 					if (history.status === "error") {
 						errorScope = "history";
@@ -1558,6 +1885,7 @@ export default function BTCChart() {
 					if (isReset) {
 						// Invalidate in-flight pagination/socket work from the old market.
 						dataGeneration += 1;
+						cancelTailSync();
 						loadMoreAbort?.abort();
 						loadMoreAbort = undefined;
 						loadingMoreRef = false;
@@ -1591,6 +1919,7 @@ export default function BTCChart() {
 					}
 					btcData = cloned;
 					lastRenderedTs = cloned[cloned.length - 1].time as number;
+					lastLiveBarTs = 0;
 					lastLoadedSymbol = targetSymbol;
 					lastLoadedInterval = targetInterval;
 
@@ -1639,7 +1968,7 @@ export default function BTCChart() {
 		);
 
 		return (
-			<Show when={isPending(() => historyMemo())}>
+			<Show when={historyLoading() && historyState() !== null}>
 				<div class="absolute top-3 right-3 z-30 flex items-center gap-2 rounded-md bg-[#0b0e14]/85 border border-white/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-indigo-400 backdrop-blur-sm">
 					<span class="w-2.5 h-2.5 border border-white/10 border-t-indigo-400 rounded-full animate-spin" />
 					<span>Updating</span>
@@ -1890,6 +2219,7 @@ export default function BTCChart() {
 			cancelLiveUpdate();
 			historyAbort?.abort();
 			historyAbort = undefined;
+			cancelTailSync();
 			loadMoreAbort?.abort();
 			loadMoreAbort = undefined;
 			if (ws) {
@@ -2705,20 +3035,17 @@ export default function BTCChart() {
 						</div>
 					)}
 				>
-					<Loading
-						fallback={
-							<div class="absolute inset-0 z-20 flex items-center justify-center bg-[#0b0e14]/80 backdrop-blur-sm">
-								<div class="flex flex-col items-center gap-4">
-									<div class="w-10 h-10 border-2 border-white/5 border-t-indigo-500 animate-spin" />
-									<span class="text-[9px] font-bold text-indigo-500 uppercase tracking-[0.4em] animate-pulse">
-										Reconstructing Market State
-									</span>
-								</div>
+					<Show when={historyLoading() && historyState() === null}>
+						<div class="absolute inset-0 z-20 flex items-center justify-center bg-[#0b0e14]/80 backdrop-blur-sm">
+							<div class="flex flex-col items-center gap-4">
+								<div class="w-10 h-10 border-2 border-white/5 border-t-indigo-500 animate-spin" />
+								<span class="text-[9px] font-bold text-indigo-500 uppercase tracking-[0.4em] animate-pulse">
+									Reconstructing Market State
+								</span>
 							</div>
-						}
-					>
-						<HistoryBridge />
-					</Loading>
+						</div>
+					</Show>
+					<HistoryBridge />
 				</Errored>
 
 				<Show when={error()}>

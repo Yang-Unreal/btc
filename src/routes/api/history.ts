@@ -7,6 +7,26 @@ const HL_API = "https://api.hyperliquid.xyz/info";
 const UPSTREAM_TIMEOUT_MS = 8_000;
 const UPSTREAM_RETRY_DELAY_MS = 300;
 const UPSTREAM_MAX_ATTEMPTS = 2;
+// A stale fallback is only useful while it is still close to the live edge.
+const LIVE_HISTORY_STALE_MAX_AGE_MS = 2 * 60 * 1000;
+// Closed pagination pages are immutable, but still bound how long an upstream
+// outage may keep serving them.
+const PAGINATION_HISTORY_STALE_MAX_AGE_MS = 30 * 60 * 1000;
+const TAIL_MAX_COUNT = 500;
+const FRESH_HEADERS = {
+	"Cache-Control": "no-store",
+	"X-History-Stale": "0",
+};
+const STALE_HEADERS = {
+	"Cache-Control": "no-store",
+	"X-History-Stale": "1",
+};
+
+const jsonResponse = (
+	data: unknown,
+	status = 200,
+	headers: Record<string, string> = FRESH_HEADERS,
+) => Response.json(data, { status, headers });
 
 class UpstreamHistoryError extends Error {
 	readonly retryable: boolean;
@@ -248,16 +268,34 @@ export const GET: APIHandler = async ({ request }) => {
 	const currency = url.searchParams.get("currency") || "USD";
 	const symbol = url.searchParams.get("symbol") || "BTC";
 	const toParam = url.searchParams.get("to");
+	const rawTail = url.searchParams.get("tail");
+	const parsedTail = rawTail ? Number.parseInt(rawTail, 10) : Number.NaN;
+	const requestedTail = Number.isFinite(parsedTail)
+		? Math.min(TAIL_MAX_COUNT, Math.max(1, Math.floor(parsedTail)))
+		: 0;
 
 	const hlIntervalMapping = HL_INTERVAL_MAP[interval as Interval] || "1h";
 	const useAggregation = interval === "1w" || interval === "1M";
 	const hlInterval = useAggregation ? "1d" : hlIntervalMapping;
 
-	const cacheKey = `history_hl_${symbol}_${currency}_${interval}_${toParam || "latest"}`;
+	const isPaginationRequest = Boolean(toParam);
+	const tailCount = isPaginationRequest ? 0 : requestedTail;
+	const windowKey = toParam
+		? toParam
+		: tailCount > 0
+			? `tail_${tailCount}`
+			: "latest";
+	const cacheKey = `history_hl_${symbol}_${currency}_${interval}_${windowKey}`;
+	const cacheTtlMs = isPaginationRequest
+		? CACHE_DURATIONS.HISTORICAL_DATA
+		: CACHE_DURATIONS.HISTORICAL_LIVE_DATA;
+	const staleMaxAgeMs = isPaginationRequest
+		? PAGINATION_HISTORY_STALE_MAX_AGE_MS
+		: LIVE_HISTORY_STALE_MAX_AGE_MS;
 	const cachedData = apiCache.get(cacheKey);
 
 	if (Array.isArray(cachedData) && cachedData.length > 0) {
-		return Response.json(cachedData);
+		return jsonResponse(cachedData);
 	}
 
 	try {
@@ -288,9 +326,45 @@ export const GET: APIHandler = async ({ request }) => {
 			// An empty page is a valid end-of-history answer, but must never
 			// poison the cache (and failed fetches above throw before here).
 			if (filtered.length > 0) {
-				apiCache.set(cacheKey, filtered, CACHE_DURATIONS.HISTORICAL_DATA);
+				apiCache.set(cacheKey, filtered, cacheTtlMs);
 			}
-			return Response.json(filtered);
+			return jsonResponse(filtered);
+		}
+
+		if (tailCount > 0) {
+			// Lightweight tail refresh for WS reconnect/gap recovery: only fetch
+			// the recent window instead of the full ~3000-candle history.
+			const now = Date.now();
+			const intervalMs = intervalToMs(hlInterval);
+			const baseMultiplier = interval === "1w" ? 7 : interval === "1M" ? 31 : 1;
+			const baseCount = Math.min(
+				3000,
+				tailCount * baseMultiplier + baseMultiplier + 1,
+			);
+			const startTimeMs = Math.max(0, now - intervalMs * baseCount);
+			let tailData = await fetchHLCandlesWithRetry(
+				symbol,
+				hlInterval,
+				startTimeMs,
+				now,
+				true,
+			);
+			if (interval === "1w") {
+				tailData = aggregateToWeekly(tailData);
+			} else if (interval === "1M") {
+				tailData = aggregateToMonthly(tailData);
+			}
+			if (tailData.length > tailCount) {
+				tailData = tailData.slice(-tailCount);
+			}
+			if (tailData.length === 0) {
+				throw new UpstreamHistoryError(
+					`No market data available for ${symbol}`,
+					{ retryable: true },
+				);
+			}
+			apiCache.set(cacheKey, tailData, cacheTtlMs);
+			return jsonResponse(tailData);
 		}
 
 		// Initial load: fetch ~3000 candles ending now
@@ -364,13 +438,16 @@ export const GET: APIHandler = async ({ request }) => {
 			});
 		}
 
-		apiCache.set(cacheKey, finalData, CACHE_DURATIONS.HISTORICAL_DATA);
-		return Response.json(finalData);
+		apiCache.set(cacheKey, finalData, cacheTtlMs);
+		return jsonResponse(finalData);
 	} catch (error) {
 		console.error("Hyperliquid History API Error:", error);
-		const stale = apiCache.getStale(cacheKey);
-		if (Array.isArray(stale) && stale.length > 0) {
-			return Response.json(stale);
+		const stale = apiCache.getStaleWithAge<number[][]>(cacheKey, staleMaxAgeMs);
+		if (stale && Array.isArray(stale.data) && stale.data.length > 0) {
+			return jsonResponse(stale.data, 200, {
+				...STALE_HEADERS,
+				"X-History-Age-Ms": String(Math.round(stale.ageMs)),
+			});
 		}
 		const message =
 			error instanceof UpstreamHistoryError
@@ -380,7 +457,9 @@ export const GET: APIHandler = async ({ request }) => {
 			error instanceof UpstreamHistoryError && error.upstreamStatus === 429
 				? 429
 				: 502;
-		return Response.json({ error: message }, { status });
+		return jsonResponse({ error: message }, status, {
+			"Cache-Control": "no-store",
+		});
 	}
 };
 

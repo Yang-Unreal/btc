@@ -29,9 +29,19 @@ class SimpleCache {
 		return entry.data as T;
 	}
 
-	getStale<T>(key: string): T | null {
+	getStaleWithAge<T>(
+		key: string,
+		maxAgeMs?: number,
+	): { data: T; ageMs: number } | null {
 		const entry = this.cache.get(key);
-		return entry ? (entry.data as T) : null;
+		if (!entry) return null;
+		const ageMs = Date.now() - entry.timestamp;
+		if (maxAgeMs !== undefined && ageMs > maxAgeMs) return null;
+		return { data: entry.data as T, ageMs };
+	}
+
+	getStale<T>(key: string, maxAgeMs?: number): T | null {
+		return this.getStaleWithAge<T>(key, maxAgeMs)?.data ?? null;
 	}
 
 	clear(): void {
@@ -52,6 +62,9 @@ export const CACHE_DURATIONS = {
 	MARKET_DATA: 30 * 1000,
 	// Price data, cache for 10 seconds
 	PRICE_DATA: 10 * 1000,
-	// Historical data, cache for 5 minutes
+	// Historical pagination pages (closed candles), cache for 5 minutes
 	HISTORICAL_DATA: 5 * 60 * 1000,
+	// Latest window includes the in-progress candle: keep the server cache
+	// short so a pre-close snapshot never sticks for minutes.
+	HISTORICAL_LIVE_DATA: 12 * 1000,
 } as const;
