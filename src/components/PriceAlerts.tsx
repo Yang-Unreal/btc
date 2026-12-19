@@ -16,6 +16,11 @@ import {
 } from "../lib/alert-trigger";
 import { SUPPORTED_ASSETS } from "../lib/constants";
 import { formatCryptoPrice } from "../lib/format";
+import {
+  getSettings,
+  primeSettings,
+  readSettingsSnapshot,
+} from "../lib/settings-client";
 
 interface PriceAlert {
   id: string;
@@ -41,6 +46,38 @@ const PENDING_PREFIX = "pending-";
 
 const STAR_PATH =
   "M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z";
+
+const SUPPORTED_ASSET_MAP = new Map(
+  SUPPORTED_ASSETS.map((asset) => [asset.symbol, asset]),
+);
+
+const sanitizeFavoriteAssets = (value: unknown): string[] => {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const symbols: string[] = [];
+  for (const item of value) {
+    if (
+      typeof item !== "string" ||
+      seen.has(item) ||
+      !SUPPORTED_ASSET_MAP.has(item)
+    ) {
+      continue;
+    }
+    seen.add(item);
+    symbols.push(item);
+  }
+  return symbols;
+};
+
+const writeFavoriteAssetsLocal = (symbols: string[]) => {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("btc_favorite_assets", JSON.stringify(symbols));
+    }
+  } catch {
+    // ignore
+  }
+};
 
 const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : "network error";
@@ -71,6 +108,7 @@ export default function PriceAlerts() {
   const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set());
   const [showAssetDropdown, setShowAssetDropdown] = createSignal(false);
   const [assetSearchQuery, setAssetSearchQuery] = createSignal("");
+  // Initialized empty so SSR and hydration always match; populated in onSettled.
   const [favoriteAssets, setFavoriteAssets] = createSignal<string[]>([]);
   const [toast, setToast] = createSignal<ToastMessage | null>(null);
   const [confirmId, setConfirmId] = createSignal<string | null>(null);
@@ -94,9 +132,14 @@ export default function PriceAlerts() {
         asset.name.toLowerCase().includes(query),
     );
   });
+  // Preserve the user's exact custom order from BTCChart's favoriteAssets list.
   const favoriteRows = createMemo(() => {
-    const favorites = new Set(favoriteAssets());
-    return visibleAssets().filter((asset) => favorites.has(asset.symbol));
+    const rows: (typeof SUPPORTED_ASSETS)[number][] = [];
+    for (const symbol of favoriteAssets()) {
+      const asset = SUPPORTED_ASSET_MAP.get(symbol);
+      if (asset) rows.push(asset);
+    }
+    return rows;
   });
   const showFavorites = createMemo(
     () => !assetQuery() && favoriteRows().length > 0,
@@ -111,6 +154,7 @@ export default function PriceAlerts() {
   let lastSyncedAt = 0;
   let tempSeq = 0;
   let toastSeq = 0;
+  let favoriteSaveSeq = 0;
   let toastTimer: number | undefined;
   let confirmTimer: number | undefined;
 
@@ -184,13 +228,52 @@ export default function PriceAlerts() {
     if (busy === 0) await fetchAlerts();
   };
 
-  const loadFavorites = async () => {
+  const applySnapshotFavorites = () => {
+    const snapshot = readSettingsSnapshot();
+    if (Array.isArray(snapshot?.favoriteAssets)) {
+      setFavoriteAssets(sanitizeFavoriteAssets(snapshot.favoriteAssets));
+      return true;
+    }
     try {
+      if (typeof localStorage !== "undefined") {
+        const saved = localStorage.getItem("btc_favorite_assets");
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) {
+            setFavoriteAssets(sanitizeFavoriteAssets(parsed));
+            return true;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  };
+
+  const loadFavorites = async (options: { force?: boolean } = {}) => {
+    const saveSeqAtStart = favoriteSaveSeq;
+    if (!options.force) applySnapshotFavorites();
+    try {
+      const settings = await getSettings(options);
+      if (saveSeqAtStart !== favoriteSaveSeq) return;
+      if (Array.isArray(settings.favoriteAssets)) {
+        const next = sanitizeFavoriteAssets(settings.favoriteAssets);
+        setFavoriteAssets(next);
+        writeFavoriteAssetsLocal(next);
+        primeSettings({ favoriteAssets: next });
+        return;
+      }
+      // Legacy fallback if favoriteAssets has never been written to user_settings.
       const res = await fetch("/api/favorites");
+      if (saveSeqAtStart !== favoriteSaveSeq) return;
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.favorites)) {
-          setFavoriteAssets(data.favorites);
+          const next = sanitizeFavoriteAssets(data.favorites);
+          setFavoriteAssets(next);
+          writeFavoriteAssetsLocal(next);
+          primeSettings({ favoriteAssets: next });
         }
       }
     } catch (e) {
@@ -198,21 +281,39 @@ export default function PriceAlerts() {
     }
   };
 
-  const toggleFavorite = async (symbol: string) => {
-    const current = favoriteAssets();
-    const next = current.includes(symbol)
-      ? current.filter((s) => s !== symbol)
-      : [...current, symbol];
+  const toggleFavorite = (symbol: string) => {
+    const prev = favoriteAssets();
+    const next = prev.includes(symbol)
+      ? prev.filter((s) => s !== symbol)
+      : [...prev, symbol];
+
     setFavoriteAssets(next);
-    try {
-      await fetch("/api/favorites", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ symbols: next }),
-      });
-    } catch (e) {
-      console.error("Failed to save favorite:", e);
-    }
+    writeFavoriteAssetsLocal(next);
+    primeSettings({ favoriteAssets: next });
+
+    const seq = ++favoriteSaveSeq;
+    void (async () => {
+      try {
+        const res = await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ favoriteAssets: next }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (e) {
+        console.error("Failed to save favorite:", e);
+        if (seq !== favoriteSaveSeq) return;
+        const current = favoriteAssets();
+        const stillOptimistic =
+          current.length === next.length &&
+          current.every((s, i) => s === next[i]);
+        if (!stillOptimistic) return;
+        setFavoriteAssets(prev);
+        writeFavoriteAssetsLocal(prev);
+        primeSettings({ favoriteAssets: prev });
+        showToast("error", "Could not save favorite markets.");
+      }
+    })();
   };
 
   onSettled(() => {
@@ -239,16 +340,27 @@ export default function PriceAlerts() {
       }
       if (Date.now() - lastSyncedAt >= FOREGROUND_REFRESH_MS) {
         void fetchAlerts();
+        void loadFavorites();
       }
       startPolling();
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (
+        event.key === "btc_settings_snapshot_v1" ||
+        event.key === "btc_favorite_assets"
+      ) {
+        applySnapshotFavorites();
+      }
     };
 
     if (!document.hidden) startPolling();
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("storage", onStorage);
 
     return () => {
       stopPolling();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("storage", onStorage);
       if (toastTimer !== undefined) window.clearTimeout(toastTimer);
       if (confirmTimer !== undefined) window.clearTimeout(confirmTimer);
     };
@@ -663,8 +775,10 @@ export default function PriceAlerts() {
             type="button"
             class="terminal-control h-[42px] pl-3.5 pr-8 text-slate-100 text-xs font-mono font-semibold cursor-pointer flex items-center gap-2 min-w-[116px]"
             onClick={() => {
-              setShowAssetDropdown(!showAssetDropdown());
+              const nextOpen = !showAssetDropdown();
+              setShowAssetDropdown(nextOpen);
               setAssetSearchQuery("");
+              if (nextOpen) void loadFavorites();
             }}
           >
             <span>{selectedSymbol()}/USDC</span>
@@ -725,6 +839,15 @@ export default function PriceAlerts() {
                           setShowAssetDropdown(false);
                           setAssetSearchQuery("");
                         }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            setSelectedSymbol(asset.symbol);
+                            setShowAssetDropdown(false);
+                            setAssetSearchQuery("");
+                          }
+                        }}
+                        role="option"
+                        tabindex={0}
                       >
                         <span class="font-semibold">{asset.symbol}</span>
                         <span class="text-[var(--color-text-dim)] truncate">
@@ -734,9 +857,10 @@ export default function PriceAlerts() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void toggleFavorite(asset.symbol);
+                            toggleFavorite(asset.symbol);
                           }}
                           class="ml-auto p-0.5 hover:bg-white/10 rounded transition-colors"
+                          aria-label="Remove from favorites"
                         >
                           <svg
                             class="w-3.5 h-3.5 text-amber-400"
@@ -785,9 +909,14 @@ export default function PriceAlerts() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void toggleFavorite(asset.symbol);
+                          toggleFavorite(asset.symbol);
                         }}
                         class="ml-auto p-0.5 hover:bg-white/10 rounded transition-colors"
+                        aria-label={
+                          favoriteAssets().includes(asset.symbol)
+                            ? "Remove from favorites"
+                            : "Add to favorites"
+                        }
                       >
                         <svg
                           class={[
