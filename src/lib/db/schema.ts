@@ -1,4 +1,11 @@
-import { numeric, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import {
+	integer,
+	numeric,
+	pgTable,
+	text,
+	timestamp,
+	uuid,
+} from "drizzle-orm/pg-core";
 
 export const favorites = pgTable("favorites", {
 	id: uuid("id").primaryKey().defaultRandom(),
@@ -35,6 +42,9 @@ export const priceAlerts = pgTable("price_alerts", {
 	direction: text("direction").notNull().default("CROSSING"), // "ABOVE", "BELOW", "CROSSING"
 	enabled: text("enabled").notNull().default("true"),
 	triggered: text("triggered").notNull().default("false"), // To prevent repeated alerts
+	repeatMode: text("repeat_mode").notNull().default("once"), // "once" | "repeat"
+	cooldownSeconds: integer("cooldown_seconds").notNull().default(60),
+	lastTriggeredAt: timestamp("last_triggered_at"), // Last notification time (nullable)
 	createdAt: timestamp("created_at").defaultNow().notNull(),
 	updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });

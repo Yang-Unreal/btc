@@ -1,4 +1,4 @@
-import {
+﻿import {
 	createMemo,
 	createSignal,
 	createStore,
@@ -7,6 +7,13 @@ import {
 	reconcile,
 	Show,
 } from "solid-js";
+import {
+	type AlertRepeatMode,
+	cooldownLabel,
+	normalizeCooldownSeconds,
+	normalizeRepeatMode,
+	parsePositivePrice,
+} from "../lib/alert-trigger";
 import { SUPPORTED_ASSETS } from "../lib/constants";
 import { formatCryptoPrice } from "../lib/format";
 
@@ -16,6 +23,9 @@ interface PriceAlert {
 	targetPrice: string;
 	enabled: string;
 	triggered: string;
+	repeatMode?: string | null;
+	cooldownSeconds?: number | string | null;
+	lastTriggeredAt?: string | null;
 }
 
 interface ToastMessage {
@@ -36,6 +46,22 @@ const PENDING_PREFIX = "pending-";
 const messageOf = (error: unknown) =>
 	error instanceof Error ? error.message : "network error";
 
+/** Deterministic UTC clock label so SSR and hydration always match. */
+const formatLastTriggered = (value: string | null | undefined): string => {
+	if (!value) return "";
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return "";
+	const hh = String(date.getUTCHours()).padStart(2, "0");
+	const mm = String(date.getUTCMinutes()).padStart(2, "0");
+	return `last ${hh}:${mm} UTC`;
+};
+
+const COOLDOWN_CHOICES = [
+	{ seconds: 60, label: "1m" },
+	{ seconds: 300, label: "5m" },
+	{ seconds: 900, label: "15m" },
+] as const;
+
 export default function PriceAlerts() {
 	// A store (not a signal) so a poll that returns unchanged data reconciles
 	// into the existing rows: `<For>` then keeps every row's DOM and focus.
@@ -53,6 +79,16 @@ export default function PriceAlerts() {
 	const [toast, setToast] = createSignal<ToastMessage | null>(null);
 	const [confirmId, setConfirmId] = createSignal<string | null>(null);
 	const [confirmBatch, setConfirmBatch] = createSignal(false);
+	const [newRepeatMode, setNewRepeatMode] =
+		createSignal<AlertRepeatMode>("once");
+	const [newCooldown, setNewCooldown] = createSignal(60);
+	// Inline edit state lives in independent local signals so the 5s poll can
+	// reconcile the store without touching the draft or stealing focus.
+	const [editingId, setEditingId] = createSignal<string | null>(null);
+	const [draftPrice, setDraftPrice] = createSignal("");
+	const [draftMode, setDraftMode] = createSignal<AlertRepeatMode>("once");
+	const [draftCooldown, setDraftCooldown] = createSignal(60);
+	const [draftError, setDraftError] = createSignal<string | null>(null);
 
 	// --- asset dropdown, computed once per query change instead of per row ---
 	const assetQuery = createMemo(() => assetSearchQuery().trim().toLowerCase());
@@ -134,7 +170,7 @@ export default function PriceAlerts() {
 		}
 	};
 
-	/** Apply → request → (re-sync | roll back + toast), with the race guards set. */
+	/** Apply â†’ request â†’ (re-sync | roll back + toast), with the race guards set. */
 	const runMutation = async (options: {
 		apply: () => void;
 		rollback: () => void;
@@ -243,9 +279,15 @@ export default function PriceAlerts() {
 
 	const addAlert = async (e: Event) => {
 		e.preventDefault();
-		const price = newPrice().trim();
-		if (!price || loading()) return;
+		const priceText = newPrice().trim();
+		if (!priceText || loading()) return;
+		if (parsePositivePrice(priceText) === null) {
+			showToast("error", "Enter a positive target price");
+			return;
+		}
 		const symbol = selectedSymbol();
+		const repeatMode = normalizeRepeatMode(newRepeatMode());
+		const cooldownSeconds = normalizeCooldownSeconds(newCooldown());
 		const tempId = `${PENDING_PREFIX}${++tempSeq}`;
 		setNewPrice("");
 		setLoading(true);
@@ -253,12 +295,15 @@ export default function PriceAlerts() {
 			await runMutation({
 				apply: () =>
 					setState((store) => {
-						store.alerts.unshift({
+						store.alerts.push({
 							id: tempId,
 							symbol,
-							targetPrice: price,
+							targetPrice: priceText,
 							enabled: "true",
 							triggered: "false",
+							repeatMode,
+							cooldownSeconds,
+							lastTriggeredAt: null,
 						});
 					}),
 				rollback: () => {
@@ -268,13 +313,18 @@ export default function PriceAlerts() {
 						);
 						if (index >= 0) store.alerts.splice(index, 1);
 					});
-					setNewPrice(price);
+					setNewPrice(priceText);
 				},
 				request: () =>
 					fetch("/api/alerts", {
 						method: "POST",
 						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({ targetPrice: price, symbol }),
+						body: JSON.stringify({
+							targetPrice: priceText,
+							symbol,
+							repeatMode,
+							cooldownSeconds,
+						}),
 					}),
 				failure: "Could not add alert",
 			});
@@ -392,6 +442,112 @@ export default function PriceAlerts() {
 		});
 	};
 
+	const focusEditPrice = (id: string) => {
+		queueMicrotask(() => {
+			const row = Array.from(
+				document.querySelectorAll<HTMLElement>("[data-alert-id]"),
+			).find((element) => element.dataset.alertId === id);
+			const input = row?.querySelector<HTMLInputElement>("[data-edit-price]");
+			input?.focus();
+			input?.select();
+		});
+	};
+
+	const beginEdit = (alert: PriceAlert) => {
+		setEditingId(alert.id);
+		setDraftPrice(String(alert.targetPrice));
+		setDraftMode(normalizeRepeatMode(alert.repeatMode));
+		setDraftCooldown(normalizeCooldownSeconds(alert.cooldownSeconds));
+		setDraftError(null);
+		focusEditPrice(alert.id);
+	};
+
+	const cancelEdit = (id: string) => {
+		setEditingId(null);
+		setDraftError(null);
+		focusInRow(id, "[data-edit-alert]");
+	};
+
+	const saveEdit = (alert: PriceAlert) => {
+		const parsedPrice = parsePositivePrice(draftPrice());
+		if (parsedPrice === null) {
+			setDraftError("Enter a positive target price");
+			return;
+		}
+		const mode = draftMode();
+		const currentPrice = Number(alert.targetPrice);
+		const currentMode = normalizeRepeatMode(alert.repeatMode);
+		const currentCooldown = normalizeCooldownSeconds(alert.cooldownSeconds);
+		const nextCooldown =
+			mode === "repeat"
+				? normalizeCooldownSeconds(draftCooldown())
+				: currentCooldown;
+		const priceChanged = parsedPrice !== currentPrice;
+		const modeChanged = mode !== currentMode;
+		const cooldownChanged =
+			mode === "repeat" && nextCooldown !== currentCooldown;
+		const id = alert.id;
+
+		if (!priceChanged && !modeChanged && !cooldownChanged) {
+			setEditingId(null);
+			setDraftError(null);
+			focusInRow(id, "[data-edit-alert]");
+			return;
+		}
+
+		const previous = {
+			targetPrice: alert.targetPrice,
+			repeatMode: alert.repeatMode,
+			cooldownSeconds: alert.cooldownSeconds,
+			triggered: alert.triggered,
+			lastTriggeredAt: alert.lastTriggeredAt,
+		};
+		const resetTrigger = priceChanged || mode === "once";
+
+		// Leave edit mode immediately: the row flips optimistically and Save is
+		// not blocked by the network round trip.
+		setEditingId(null);
+		setDraftError(null);
+		focusInRow(id, "[data-edit-alert]");
+
+		void runMutation({
+			apply: () =>
+				setState((store) => {
+					const target = store.alerts.find((row) => row.id === id);
+					if (!target) return;
+					target.targetPrice = String(parsedPrice);
+					target.repeatMode = mode;
+					target.cooldownSeconds = nextCooldown;
+					if (resetTrigger) {
+						target.triggered = "false";
+						target.lastTriggeredAt = null;
+					}
+				}),
+			rollback: () =>
+				setState((store) => {
+					const target = store.alerts.find((row) => row.id === id);
+					if (!target) return;
+					target.targetPrice = previous.targetPrice;
+					target.repeatMode = previous.repeatMode;
+					target.cooldownSeconds = previous.cooldownSeconds;
+					target.triggered = previous.triggered;
+					target.lastTriggeredAt = previous.lastTriggeredAt;
+				}),
+			request: () =>
+				fetch("/api/alerts", {
+					method: "PATCH",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						id,
+						targetPrice: parsedPrice,
+						repeatMode: mode,
+						cooldownSeconds: nextCooldown,
+					}),
+				}),
+			failure: "Could not update alert",
+		});
+	};
+
 	/** First click arms the row (no blocking dialog), second click deletes. */
 	const requestDelete = (id: string) => {
 		if (confirmId() === id) {
@@ -449,8 +605,8 @@ export default function PriceAlerts() {
 			<Show when={toast()}>
 				{(current) => (
 					<div
-						role="status"
-						aria-live="polite"
+						role={current().kind === "error" ? "alert" : "status"}
+						aria-live={current().kind === "error" ? "assertive" : "polite"}
 						class={[
 							"fixed top-20 right-4 z-50 max-w-sm w-[calc(100%-2rem)] sm:w-auto sm:min-w-72 rounded-lg border px-4 py-3 shadow-2xl backdrop-blur-md",
 							current().kind === "error"
@@ -476,7 +632,7 @@ export default function PriceAlerts() {
 
 			<div class="flex items-center justify-between">
 				<h3 class="text-lg font-bold text-white flex items-center gap-2">
-					<span class="text-indigo-400">🔔</span> Price Alerts
+					<span class="text-indigo-400">ðŸ””</span> Price Alerts
 				</h3>
 				<div class="flex items-center gap-3">
 					<Show when={state.alerts.length > 0}>
@@ -514,7 +670,7 @@ export default function PriceAlerts() {
 				onSubmit={(e) => {
 					void addAlert(e);
 				}}
-				class="flex gap-2"
+				class="flex flex-wrap gap-2"
 			>
 				<div class="relative shrink-0">
 					<button
@@ -528,7 +684,7 @@ export default function PriceAlerts() {
 						<span>{selectedSymbol()}/USDC</span>
 					</button>
 					<span class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 text-xs pointer-events-none">
-						▼
+						â–¼
 					</span>
 					<Show when={showAssetDropdown()}>
 						<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-white/10 shadow-2xl rounded-xl py-1 min-w-[200px]">
@@ -646,18 +802,68 @@ export default function PriceAlerts() {
 						</div>
 					</Show>
 				</div>
-				<div class="relative flex-1">
+				<div class="relative flex-1 min-w-[150px]">
 					<span class="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500 font-mono">
 						$
 					</span>
 					<input
 						type="number"
 						step="any"
+						inputmode="decimal"
 						placeholder="Enter target price..."
+						aria-label="New alert target price"
 						value={newPrice()}
 						onInput={(e) => setNewPrice(e.currentTarget.value)}
 						class="w-full bg-black/40 border border-white/10 rounded-xl pl-8 pr-4 py-3 text-white focus:outline-none focus:border-indigo-500 transition-colors font-mono tabular-nums"
 					/>
+				</div>
+				<div class="flex items-center gap-1.5 shrink-0">
+					<div
+						role="group"
+						aria-label="New alert repeat mode"
+						class="inline-flex items-center rounded-xl bg-black/40 border border-white/10 p-0.5"
+					>
+						<button
+							type="button"
+							aria-pressed={newRepeatMode() === "once" ? "true" : "false"}
+							onClick={() => setNewRepeatMode("once")}
+							class={[
+								"px-2.5 py-2 rounded-lg text-[10px] font-black uppercase tracking-wider transition-colors",
+								newRepeatMode() === "once"
+									? "bg-indigo-600 text-white"
+									: "text-slate-400 hover:text-slate-200",
+							]}
+						>
+							Once
+						</button>
+						<button
+							type="button"
+							aria-pressed={newRepeatMode() === "repeat" ? "true" : "false"}
+							onClick={() => setNewRepeatMode("repeat")}
+							class={[
+								"px-2.5 py-2 rounded-lg text-[10px] font-black uppercase tracking-wider transition-colors",
+								newRepeatMode() === "repeat"
+									? "bg-indigo-600 text-white"
+									: "text-slate-400 hover:text-slate-200",
+							]}
+						>
+							Repeat
+						</button>
+					</div>
+					<Show when={newRepeatMode() === "repeat"}>
+						<select
+							aria-label="Repeat cooldown"
+							value={String(newCooldown())}
+							onChange={(e) => setNewCooldown(Number(e.currentTarget.value))}
+							class="bg-black/40 border border-white/10 rounded-xl px-2 py-3 text-white text-[10px] font-bold focus:outline-none focus:border-indigo-500 cursor-pointer"
+						>
+							<For each={COOLDOWN_CHOICES}>
+								{(choice) => (
+									<option value={String(choice.seconds)}>{choice.label}</option>
+								)}
+							</For>
+						</select>
+					</Show>
 				</div>
 				<button
 					type="submit"
@@ -679,120 +885,301 @@ export default function PriceAlerts() {
 						const isSelected = () => selectedIds().has(alert.id);
 						const isPendingRow = () => alert.id.startsWith(PENDING_PREFIX);
 						const isArmed = () => confirmId() === alert.id;
+						const mode = () => normalizeRepeatMode(alert.repeatMode);
+						const cooldown = () =>
+							normalizeCooldownSeconds(alert.cooldownSeconds);
+						const isEditing = () => editingId() === alert.id;
 
 						return (
 							<div
 								data-alert-id={alert.id}
+								data-alert-mode={mode()}
+								data-alert-editing={isEditing() ? "true" : "false"}
 								class={[
-									"flex items-center justify-between p-4 rounded-2xl border transition-colors",
+									"flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl border transition-colors",
 									isSelected()
 										? "bg-indigo-500/10 border-indigo-500/30"
 										: isEnabled()
 											? "bg-white/5 border-white/10"
 											: "bg-black/20 border-white/5 opacity-60",
 									isPendingRow() ? "animate-pulse" : "",
+									isEditing() ? "ring-1 ring-indigo-500/40" : "",
 								]}
 							>
-								<div class="flex items-center gap-4">
-									<input
-										type="checkbox"
-										checked={isSelected()}
-										onChange={() => toggleSelect(alert.id)}
-										class="w-4 h-4 rounded border-white/20 bg-black/40 text-indigo-500 focus:ring-indigo-500 focus:ring-offset-0 cursor-pointer shrink-0"
-									/>
-									<div
-										class={[
-											"w-2 h-2 rounded-full",
-											isEnabled()
-												? isTriggered()
-													? "bg-amber-400"
-													: "bg-emerald-400"
-												: "bg-slate-600",
-										]}
-									/>
-									<div>
-										<div class="text-white font-bold font-mono tabular-nums">
-											{alert.symbol}/USDC:{" "}
-											{formatCryptoPrice(Number(alert.targetPrice), "USD")}
-										</div>
-										<div class="text-[10px] text-slate-500 uppercase font-bold tracking-wider">
-											{isTriggered() ? "Triggered" : "Active"}
-										</div>
-									</div>
-								</div>
+								<Show
+									when={isEditing()}
+									fallback={
+										<>
+											<div class="flex items-center gap-3 min-w-0 flex-1">
+												<input
+													type="checkbox"
+													checked={isSelected()}
+													onChange={() => toggleSelect(alert.id)}
+													class="w-4 h-4 rounded border-white/20 bg-black/40 text-indigo-500 focus:ring-indigo-500 focus:ring-offset-0 cursor-pointer shrink-0"
+												/>
+												<div
+													class={[
+														"w-2 h-2 rounded-full shrink-0",
+														isEnabled()
+															? isTriggered()
+																? "bg-amber-400"
+																: "bg-emerald-400"
+															: "bg-slate-600",
+													]}
+												/>
+												<div class="min-w-0">
+													<div class="text-white font-bold font-mono tabular-nums break-words">
+														{alert.symbol}/USDC:{" "}
+														{formatCryptoPrice(
+															Number(alert.targetPrice),
+															"USD",
+														)}
+													</div>
+													<div class="mt-0.5 flex flex-wrap items-center gap-1.5">
+														<span class="text-[10px] text-slate-500 uppercase font-bold tracking-wider">
+															{isTriggered() ? "Triggered" : "Active"}
+														</span>
+														<span
+															class={[
+																"px-1.5 py-[1px] rounded-md text-[9px] font-black uppercase tracking-wider border",
+																mode() === "repeat"
+																	? "text-indigo-300 bg-indigo-500/10 border-indigo-500/20"
+																	: "text-slate-400 bg-white/5 border-white/10",
+															]}
+														>
+															{mode() === "repeat" ? "Repeat" : "Once"}
+														</span>
+														<Show when={mode() === "repeat"}>
+															<span
+																data-alert-cooldown={String(cooldown())}
+																class="text-[9px] font-mono uppercase tracking-wider text-slate-500"
+															>
+																{cooldownLabel(cooldown())}
+															</span>
+															<Show when={alert.lastTriggeredAt}>
+																<span
+																	data-alert-last-triggered
+																	class="text-[9px] font-mono text-slate-600"
+																>
+																	{formatLastTriggered(alert.lastTriggeredAt)}
+																</span>
+															</Show>
+														</Show>
+													</div>
+												</div>
+											</div>
 
-								<div class="flex items-center gap-2">
-									<button
-										type="button"
-										disabled={isPendingRow()}
-										onClick={() => toggleAlert(alert.id, isEnabled())}
-										class={[
-											"px-3 py-1.5 rounded-lg text-xs font-black transition-colors disabled:opacity-40",
-											isEnabled()
-												? "bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30"
-												: "bg-zinc-800 text-slate-500 hover:bg-zinc-700",
-										]}
-									>
-										{isEnabled() ? "ON" : "OFF"}
-									</button>
-									<Show
-										when={isArmed()}
-										fallback={
-											<button
-												type="button"
-												data-delete-trigger
-												disabled={isPendingRow()}
-												aria-label={`Delete ${alert.symbol} alert at ${formatCryptoPrice(Number(alert.targetPrice), "USD")}`}
-												onClick={() => requestDelete(alert.id)}
-												class="p-2 text-slate-500 hover:text-rose-400 transition-colors disabled:opacity-40"
-											>
-												<svg
-													class="w-4 h-4"
-													fill="none"
-													stroke="currentColor"
-													viewBox="0 0 24 24"
+											<div class="flex items-center gap-1.5 shrink-0">
+												<button
+													type="button"
+													disabled={isPendingRow()}
+													onClick={() => toggleAlert(alert.id, isEnabled())}
+													class={[
+														"px-3 py-1.5 rounded-lg text-xs font-black transition-colors disabled:opacity-40",
+														isEnabled()
+															? "bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30"
+															: "bg-zinc-800 text-slate-500 hover:bg-zinc-700",
+													]}
 												>
-													<title>Delete alert</title>
-													<path
-														stroke-linecap="round"
-														stroke-linejoin="round"
-														stroke-width="2"
-														d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-													/>
-												</svg>
-											</button>
-										}
+													{isEnabled() ? "ON" : "OFF"}
+												</button>
+												<button
+													type="button"
+													data-edit-alert
+													disabled={isPendingRow()}
+													aria-label="Edit alert"
+													onClick={() => beginEdit(alert)}
+													class="p-2 text-slate-500 hover:text-indigo-300 transition-colors disabled:opacity-40"
+												>
+													<svg
+														class="w-4 h-4"
+														fill="none"
+														stroke="currentColor"
+														viewBox="0 0 24 24"
+													>
+														<title>Edit alert</title>
+														<path
+															stroke-linecap="round"
+															stroke-linejoin="round"
+															stroke-width="2"
+															d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
+														/>
+													</svg>
+												</button>
+												<Show
+													when={isArmed()}
+													fallback={
+														<button
+															type="button"
+															data-delete-trigger
+															disabled={isPendingRow()}
+															aria-label={`Delete ${alert.symbol} alert at ${formatCryptoPrice(Number(alert.targetPrice), "USD")}`}
+															onClick={() => requestDelete(alert.id)}
+															class="p-2 text-slate-500 hover:text-rose-400 transition-colors disabled:opacity-40"
+														>
+															<svg
+																class="w-4 h-4"
+																fill="none"
+																stroke="currentColor"
+																viewBox="0 0 24 24"
+															>
+																<title>Delete alert</title>
+																<path
+																	stroke-linecap="round"
+																	stroke-linejoin="round"
+																	stroke-width="2"
+																	d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
+																/>
+															</svg>
+														</button>
+													}
+												>
+													<div
+														role="group"
+														aria-label="Confirm delete"
+														class="flex items-center gap-1"
+														onKeyDown={(e) => {
+															if (e.key === "Escape") {
+																e.preventDefault();
+																e.stopPropagation();
+																cancelDelete();
+															}
+														}}
+													>
+														<button
+															type="button"
+															onClick={() => requestDelete(alert.id)}
+															class="px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider bg-rose-600 text-white hover:bg-rose-500 transition-colors"
+														>
+															Delete
+														</button>
+														<button
+															type="button"
+															data-confirm-cancel
+															onClick={cancelDelete}
+															class="px-2 py-1.5 text-[10px] font-bold text-slate-400 hover:text-slate-200 transition-colors"
+														>
+															Cancel
+														</button>
+													</div>
+												</Show>
+											</div>
+										</>
+									}
+								>
+									<div
+										role="group"
+										aria-label="Edit alert"
+										class="flex flex-1 flex-wrap items-center gap-2 min-w-0"
+										onKeyDown={(e) => {
+											if (e.key === "Escape") {
+												e.preventDefault();
+												e.stopPropagation();
+												cancelEdit(alert.id);
+											}
+										}}
 									>
-										<div
-											role="group"
-											aria-label="Confirm delete"
-											class="flex items-center gap-1"
+										<input
+											type="number"
+											step="any"
+											inputmode="decimal"
+											data-edit-price
+											aria-label="New target price"
+											aria-invalid={draftError() ? "true" : undefined}
+											value={draftPrice()}
+											onInput={(e) => {
+												setDraftPrice(e.currentTarget.value);
+												if (draftError()) setDraftError(null);
+											}}
 											onKeyDown={(e) => {
-												if (e.key === "Escape") {
+												if (e.key === "Enter") {
 													e.preventDefault();
-													e.stopPropagation();
-													cancelDelete();
+													saveEdit(alert);
 												}
 											}}
+											class={[
+												"w-32 sm:w-44 bg-black/40 border rounded-lg px-3 py-2 text-white text-xs font-mono tabular-nums focus:outline-none transition-colors",
+												draftError()
+													? "border-rose-500"
+													: "border-white/10 focus:border-indigo-500",
+											]}
+										/>
+										<div
+											role="group"
+											aria-label="Repeat mode"
+											class="inline-flex items-center rounded-lg bg-black/40 border border-white/10 p-0.5"
 										>
 											<button
 												type="button"
-												onClick={() => requestDelete(alert.id)}
-												class="px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider bg-rose-600 text-white hover:bg-rose-500 transition-colors"
+												aria-pressed={draftMode() === "once" ? "true" : "false"}
+												onClick={() => setDraftMode("once")}
+												class={[
+													"px-2.5 py-1.5 rounded-md text-[10px] font-black uppercase tracking-wider transition-colors",
+													draftMode() === "once"
+														? "bg-indigo-600 text-white"
+														: "text-slate-400 hover:text-slate-200",
+												]}
 											>
-												Delete
+												Once
 											</button>
 											<button
 												type="button"
-												data-confirm-cancel
-												onClick={cancelDelete}
-												class="px-2 py-1.5 text-[10px] font-bold text-slate-400 hover:text-slate-200 transition-colors"
+												aria-pressed={
+													draftMode() === "repeat" ? "true" : "false"
+												}
+												onClick={() => setDraftMode("repeat")}
+												class={[
+													"px-2.5 py-1.5 rounded-md text-[10px] font-black uppercase tracking-wider transition-colors",
+													draftMode() === "repeat"
+														? "bg-indigo-600 text-white"
+														: "text-slate-400 hover:text-slate-200",
+												]}
 											>
-												Cancel
+												Repeat
 											</button>
 										</div>
+										<Show when={draftMode() === "repeat"}>
+											<select
+												aria-label="Repeat cooldown"
+												value={String(draftCooldown())}
+												onChange={(e) =>
+													setDraftCooldown(Number(e.currentTarget.value))
+												}
+												class="bg-black/40 border border-white/10 rounded-lg px-2 py-2 text-white text-[10px] font-bold focus:outline-none focus:border-indigo-500 cursor-pointer"
+											>
+												<For each={COOLDOWN_CHOICES}>
+													{(choice) => (
+														<option value={String(choice.seconds)}>
+															{choice.label}
+														</option>
+													)}
+												</For>
+											</select>
+										</Show>
+										<button
+											type="button"
+											onClick={() => saveEdit(alert)}
+											class="px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider bg-indigo-600 text-white hover:bg-indigo-500 transition-colors"
+										>
+											Save
+										</button>
+										<button
+											type="button"
+											onClick={() => cancelEdit(alert.id)}
+											class="px-2 py-1.5 text-[10px] font-bold text-slate-400 hover:text-slate-200 transition-colors"
+										>
+											Cancel
+										</button>
+									</div>
+									<Show when={draftError()}>
+										<p
+											role="alert"
+											class="w-full text-[10px] text-rose-400 font-mono"
+										>
+											{draftError()}
+										</p>
 									</Show>
-								</div>
+								</Show>
 							</div>
 						);
 					}}

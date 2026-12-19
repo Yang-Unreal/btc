@@ -1,4 +1,10 @@
 import { and, eq } from "drizzle-orm";
+import {
+	DEFAULT_COOLDOWN_SECONDS,
+	evaluateAlertTrigger,
+	normalizeCooldownSeconds,
+	normalizeRepeatMode,
+} from "../lib/alert-trigger";
 import { ASSET_MAP } from "../lib/constants";
 import { assertDb, db } from "../lib/db";
 import { withDbRetry } from "../lib/db/retry";
@@ -25,7 +31,13 @@ const state = {
 	// In-memory copy of the active alerts. The hot path (a trade tick) must
 	// never wait on a database round trip.
 	alerts: [] as PriceAlert[],
-	previousPrices: {} as Record<string, number>,
+	// Per-alert last observed price, so editing one alert never leaks a stale
+	// baseline into another alert (or itself).
+	baselines: new Map<string, number>(),
+	// Recently triggered timestamps kept in memory until the DB write lands.
+	lastTriggeredOverrides: new Map<string, number>(),
+	// Alerts whose baseline/trigger state is being reset by an API edit.
+	resetting: new Set<string>(),
 	connecting: false,
 	recentlyTriggered: new Set<string>(),
 };
@@ -48,15 +60,14 @@ async function loadActiveAlerts(): Promise<PriceAlert[]> {
 			),
 	);
 
-	const previousSymbols = new Set(state.alerts.map((a) => a.symbol || "BTC"));
-	for (const alert of alerts) {
-		const sym = alert.symbol || "BTC";
-		// First alert for a symbol: no previous price is meaningful yet, so
-		// let the first trade tick seed it instead of comparing against stale
-		// data from a previous alert.
-		if (!previousSymbols.has(sym)) delete state.previousPrices[sym];
-	}
 	state.alerts = alerts;
+	const activeIds = new Set(alerts.map((alert) => alert.id));
+	for (const id of state.baselines.keys()) {
+		if (!activeIds.has(id)) state.baselines.delete(id);
+	}
+	for (const id of state.lastTriggeredOverrides.keys()) {
+		if (!activeIds.has(id)) state.lastTriggeredOverrides.delete(id);
+	}
 	debugLog(`loaded ${alerts.length} active alert(s)`);
 	return alerts;
 }
@@ -96,30 +107,55 @@ function applySubscriptions(ws: WebSocket, alerts: PriceAlert[]) {
 	}
 }
 
-async function refreshAlertsAndSubscriptions(): Promise<void> {
-	const alerts = await loadActiveAlerts();
-	const ws = state.ws;
-	if (ws && ws.readyState === WebSocket.OPEN) {
-		applySubscriptions(ws, alerts);
+async function refreshAlertsAndSubscriptions(
+	resetIds: string[] = [],
+): Promise<void> {
+	try {
+		const alerts = await loadActiveAlerts();
+		const ws = state.ws;
+		if (ws && ws.readyState === WebSocket.OPEN) {
+			applySubscriptions(ws, alerts);
+		}
+	} finally {
+		for (const id of resetIds) {
+			state.baselines.delete(id);
+			state.lastTriggeredOverrides.delete(id);
+			state.resetting.delete(id);
+		}
 	}
 }
 
 /**
- * Called by the alerts API after a create/toggle/delete so a new alert is
- * armed immediately instead of on the next 30s reconciliation poll.
- * `rearmedId` lets a manually re-enabled alert trigger right away even if it
- * fired within the last few minutes.
+ * Called by the alerts API after a create/toggle/delete/edit so changes take
+ * effect immediately instead of on the next 30s reconciliation poll.
+ * `rearmedId` / `editedId` let a manually re-armed or edited alert start from
+ * a fresh crossing baseline and reset cooldown as appropriate.
  */
 export function notifyPriceAlertsChanged(options?: {
 	rearmedId?: string;
+	editedId?: string;
+	resetTrigger?: boolean;
 }): void {
-	if (options?.rearmedId) state.recentlyTriggered.delete(options.rearmedId);
+	if (options?.rearmedId) {
+		state.recentlyTriggered.delete(options.rearmedId);
+		state.baselines.delete(options.rearmedId);
+		state.lastTriggeredOverrides.delete(options.rearmedId);
+	}
+	const resetIds: string[] = [];
+	if (options?.editedId) {
+		state.recentlyTriggered.delete(options.editedId);
+		if (options.resetTrigger) {
+			state.resetting.add(options.editedId);
+			state.lastTriggeredOverrides.delete(options.editedId);
+			resetIds.push(options.editedId);
+		}
+	}
 	debugLog(
 		`instance=${INSTANCE_ID} alerts changed, refreshing (ws=${
 			state.ws?.readyState ?? "none"
 		})`,
 	);
-	refreshAlertsAndSubscriptions().catch((e) =>
+	refreshAlertsAndSubscriptions(resetIds).catch((e) =>
 		console.error("[price-alerts-ws] alert refresh failed:", e),
 	);
 }
@@ -130,12 +166,21 @@ function triggerAlert(
 	px: number,
 	target: number,
 ) {
-	state.recentlyTriggered.add(alert.id);
-	// Drop it from the in-memory list right away so another trade tick in the
-	// same batch cannot notify twice.
-	state.alerts = state.alerts.filter((a) => a.id !== alert.id);
+	const repeat = normalizeRepeatMode(alert.repeatMode) === "repeat";
+	const now = new Date();
+	if (repeat) {
+		// Repeat alerts stay active after notifying; only the cooldown timestamp
+		// advances (in memory immediately, persisted asynchronously).
+		alert.lastTriggeredAt = now;
+		state.lastTriggeredOverrides.set(alert.id, now.getTime());
+	} else {
+		state.recentlyTriggered.add(alert.id);
+		// Drop it from the in-memory list right away so another trade tick in the
+		// same batch cannot notify twice.
+		state.alerts = state.alerts.filter((a) => a.id !== alert.id);
+	}
 
-	const timeStr = new Date().toLocaleString("zh-CN", {
+	const timeStr = now.toLocaleString("zh-CN", {
 		timeZone: "Asia/Shanghai",
 	});
 	const message = [
@@ -145,20 +190,28 @@ function triggerAlert(
 		`💰 当前价格: <b>$${px.toFixed(2)}</b>`,
 		`🎯 目标价格: <b>$${target.toFixed(2)}</b>`,
 		"",
-		"🚀 价格已达到您的预设目标！",
+		repeat
+			? "🔁 重复提醒已触发，冷却结束后可再次提醒。"
+			: "🚀 价格已达到您的预设目标！",
 	].join("\n");
+
+	const setValues = repeat
+		? { lastTriggeredAt: now, updatedAt: now }
+		: {
+				triggered: "true",
+				enabled: "false",
+				lastTriggeredAt: now,
+				updatedAt: now,
+			};
 
 	// Fire the notification immediately; persistence is bookkeeping and must
 	// not add latency in front of Telegram (nor block the next trade tick).
 	console.log(
-		`[price-alerts-ws] TRIGGERED ${sym} @ ${px} (target ${target}), notifying Telegram`,
+		`[price-alerts-ws] TRIGGERED ${sym} @ ${px} (target ${target}, mode=${repeat ? "repeat" : "once"}), notifying Telegram`,
 	);
 	void sendTelegramMessage(message, "price-alerts-ws");
 	withDbRetry(() =>
-		db
-			.update(priceAlerts)
-			.set({ triggered: "true", enabled: "false", updatedAt: new Date() })
-			.where(eq(priceAlerts.id, alert.id)),
+		db.update(priceAlerts).set(setValues).where(eq(priceAlerts.id, alert.id)),
 	).catch((e) =>
 		console.error("[price-alerts-ws] failed to mark alert triggered:", e),
 	);
@@ -175,6 +228,7 @@ function handleTrades(data: TradeData[]) {
 	const bySymbol = new Map<string, PriceAlert[]>();
 	for (const alert of state.alerts) {
 		if (state.recentlyTriggered.has(alert.id)) continue;
+		if (state.resetting.has(alert.id)) continue;
 		const sym = alert.symbol || "BTC";
 		const list = bySymbol.get(sym);
 		if (list) list.push(alert);
@@ -184,24 +238,45 @@ function handleTrades(data: TradeData[]) {
 
 	for (const trade of data) {
 		const px = Number.parseFloat(trade.px);
-		if (!trade.coin || Number.isNaN(px)) continue;
+		if (!trade.coin || !Number.isFinite(px)) continue;
 
 		const sym = HL_COIN_TO_SYMBOL[trade.coin] || trade.coin;
 		const list = bySymbol.get(sym);
 		if (!list) continue;
 
-		const prev = state.previousPrices[sym] || 0;
-		state.previousPrices[sym] = px;
-		if (prev <= 0) continue;
-
+		const now = Date.now();
 		for (const alert of list) {
 			if (state.recentlyTriggered.has(alert.id)) continue;
+			if (state.resetting.has(alert.id)) continue;
 
 			const target = Number(alert.targetPrice);
-			const crossedUp = prev < target && px >= target;
-			const crossedDown = prev > target && px <= target;
-
-			if (crossedUp || crossedDown) {
+			const mode = normalizeRepeatMode(alert.repeatMode);
+			const lastObserved = state.baselines.has(alert.id)
+				? (state.baselines.get(alert.id) ?? null)
+				: null;
+			const dbTriggeredAt = alert.lastTriggeredAt
+				? new Date(alert.lastTriggeredAt).getTime()
+				: null;
+			const override = state.lastTriggeredOverrides.get(alert.id) ?? null;
+			const lastTriggeredAt =
+				override !== null &&
+				(dbTriggeredAt === null || override > dbTriggeredAt)
+					? override
+					: dbTriggeredAt;
+			const evaluation = evaluateAlertTrigger({
+				mode,
+				targetPrice: target,
+				currentPrice: px,
+				lastObservedPrice: lastObserved,
+				lastTriggeredAt,
+				cooldownSeconds:
+					alert.cooldownSeconds === null || alert.cooldownSeconds === undefined
+						? DEFAULT_COOLDOWN_SECONDS
+						: normalizeCooldownSeconds(alert.cooldownSeconds),
+				now,
+			});
+			state.baselines.set(alert.id, evaluation.nextObservedPrice);
+			if (evaluation.shouldTrigger) {
 				triggerAlert(alert, sym, px, target);
 			}
 		}
@@ -267,7 +342,7 @@ function connect() {
 		state.subscriptions.clear();
 		// Prices observed before the disconnect are stale; comparing the first
 		// trade after reconnect against them would cause false triggers.
-		state.previousPrices = {};
+		state.baselines.clear();
 		state.reconnectTimer = setTimeout(connect, 2000);
 	};
 
