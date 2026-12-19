@@ -15,7 +15,7 @@ import {
   parsePositivePrice,
 } from "../lib/alert-trigger";
 import { SUPPORTED_ASSETS } from "../lib/constants";
-import { formatCryptoPrice } from "../lib/format";
+import { formatNotificationPrice } from "../lib/format";
 import {
   getSettings,
   primeSettings,
@@ -264,7 +264,6 @@ export default function PriceAlerts() {
         primeSettings({ favoriteAssets: next });
         return;
       }
-      // Legacy fallback if favoriteAssets has never been written to user_settings.
       const res = await fetch("/api/favorites");
       if (saveSeqAtStart !== favoriteSaveSeq) return;
       if (res.ok) {
@@ -1103,7 +1102,7 @@ export default function PriceAlerts() {
                         <div class="min-w-0">
                           <div class="text-slate-100 text-sm font-semibold font-mono tabular-nums wrap-break-word">
                             {alert.symbol}/USDC:{" "}
-                            {formatCryptoPrice(
+                            {formatNotificationPrice(
                               Number(alert.targetPrice),
                               "USD",
                             )}
@@ -1186,7 +1185,7 @@ export default function PriceAlerts() {
                               type="button"
                               data-delete-trigger
                               disabled={isPendingRow()}
-                              aria-label={`Delete ${alert.symbol} alert at ${formatCryptoPrice(Number(alert.targetPrice), "USD")}`}
+                              aria-label={`Delete ${alert.symbol} alert at ${formatNotificationPrice(Number(alert.targetPrice), "USD")}`}
                               onClick={() => requestDelete(alert.id)}
                               class="p-2 rounded-md text-slate-400 hover:text-rose-400 hover:bg-white/[0.04] transition-colors disabled:opacity-40"
                             >
