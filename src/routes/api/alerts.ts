@@ -1,4 +1,4 @@
-﻿import { desc, eq, inArray } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import type { APIHandler } from "filesystem-routing/api";
 import {
 	buildAlertEditUpdate,

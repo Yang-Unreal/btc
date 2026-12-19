@@ -1,4 +1,4 @@
-﻿import {
+import {
 	createMemo,
 	createSignal,
 	createStore,
@@ -170,7 +170,7 @@ export default function PriceAlerts() {
 		}
 	};
 
-	/** Apply â†’ request â†’ (re-sync | roll back + toast), with the race guards set. */
+	/** Apply → request → (re-sync | roll back + toast), with the race guards set. */
 	const runMutation = async (options: {
 		apply: () => void;
 		rollback: () => void;
@@ -632,7 +632,7 @@ export default function PriceAlerts() {
 
 			<div class="flex items-center justify-between">
 				<h3 class="text-lg font-bold text-white flex items-center gap-2">
-					<span class="text-indigo-400">ðŸ””</span> Price Alerts
+					<span class="text-indigo-400">🔔</span> Price Alerts
 				</h3>
 				<div class="flex items-center gap-3">
 					<Show when={state.alerts.length > 0}>
@@ -684,7 +684,7 @@ export default function PriceAlerts() {
 						<span>{selectedSymbol()}/USDC</span>
 					</button>
 					<span class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 text-xs pointer-events-none">
-						â–¼
+						▼
 					</span>
 					<Show when={showAssetDropdown()}>
 						<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-white/10 shadow-2xl rounded-xl py-1 min-w-[200px]">
