@@ -9,6 +9,7 @@ import { ASSET_MAP } from "../lib/constants";
 import { assertDb, db } from "../lib/db";
 import { withDbRetry } from "../lib/db/retry";
 import { type PriceAlert, priceAlerts } from "../lib/db/schema";
+import { formatNotificationPrice } from "../lib/format";
 import { sendTelegramMessage, warmUpTelegram } from "../lib/telegram";
 
 const HL_WS = "wss://api.hyperliquid.xyz/ws";
@@ -187,8 +188,8 @@ function triggerAlert(
 		`🔔 <b>${sym} 价格提醒触发!</b>`,
 		"",
 		`⏰ 时间: ${timeStr}`,
-		`💰 当前价格: <b>$${px.toFixed(2)}</b>`,
-		`🎯 目标价格: <b>$${target.toFixed(2)}</b>`,
+		`💰 当前价格: <b>${formatNotificationPrice(px)}</b>`,
+		`🎯 目标价格: <b>${formatNotificationPrice(target)}</b>`,
 		"",
 		repeat
 			? "🔁 重复提醒已触发，冷却结束后可再次提醒。"

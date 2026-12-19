@@ -1,3 +1,4 @@
+import { formatNotificationPrice } from "../lib/format";
 import { sendTelegramMessage, warmUpTelegram } from "../lib/telegram";
 import type { Interval } from "../lib/types";
 
@@ -144,7 +145,7 @@ async function evaluateCandle(tf: string, candle: Candle): Promise<void> {
 			"",
 			`⏰ 时间: ${closeTimeStr}`,
 			`📊 方向: ${direction}`,
-			`💥 实体范围: ${candle.body.toFixed(2)}  (O: $${candle.open.toFixed(2)} → C: $${candle.close.toFixed(2)})`,
+			`💥 实体范围: ${formatNotificationPrice(candle.body, "")}  (O: ${formatNotificationPrice(candle.open)} → C: ${formatNotificationPrice(candle.close)})`,
 			`📏 实体占比: ${candlePercent(candle).toFixed(2)}%`,
 			`📈 前${COMPARE_CANDLES}根最大实体: ${maxPct}%  (逐根: ${recentStr})`,
 			`⚡ 放大倍数: <b>${ratio.toFixed(2)}x</b> (阈值: ${MULTIPLIER}x)`,

@@ -22,6 +22,24 @@ function getFormatter(fractionDigits: number, currency: string) {
 	return formatter;
 }
 
+function getDecimalFormatter(
+	minFractionDigits: number,
+	maxFractionDigits: number,
+	locale: string,
+) {
+	const key = `dec_${locale}_${minFractionDigits}_${maxFractionDigits}`;
+	let formatter = formatters.get(key);
+	if (!formatter) {
+		formatter = new Intl.NumberFormat(locale, {
+			style: "decimal",
+			minimumFractionDigits: minFractionDigits,
+			maximumFractionDigits: maxFractionDigits,
+		});
+		formatters.set(key, formatter);
+	}
+	return formatter;
+}
+
 /**
  * Formats a number into a subscript notation for leading zeros.
  * Example: 0.000006588 -> $0.0₅6588
@@ -57,6 +75,41 @@ export function formatCryptoPrice(price: number, currency = "USD"): string {
 		.join("");
 
 	return `${symbol}0.0${subscriptCount}${displayDigits}`;
+}
+
+/**
+ * Plain-text price formatter for notifications (Telegram, logs, etc.).
+ * Preserves real decimals for low-price coins without subscript unicode
+ * characters or scientific notation.
+ * Pass `currency = ""` to omit the currency symbol (e.g. for price deltas).
+ */
+export function formatNotificationPrice(
+	price: number,
+	currency = "USD",
+): string {
+	if (!Number.isFinite(price)) return "—";
+	const symbol = currency ? (CURRENCY_SYMBOLS[currency] ?? currency) : "";
+	const locale = currency === "EUR" ? "de-DE" : "en-US";
+	const abs = Math.abs(price);
+	if (abs === 0) return `${symbol}0.00`;
+
+	const sign = price < 0 ? "-" : "";
+
+	if (abs >= 100) {
+		return `${sign}${symbol}${getDecimalFormatter(2, 4, locale).format(abs)}`;
+	}
+	if (abs >= 1) {
+		return `${sign}${symbol}${getDecimalFormatter(2, 6, locale).format(abs)}`;
+	}
+	if (abs >= 0.0001) {
+		return `${sign}${symbol}${getDecimalFormatter(2, 8, locale).format(abs)}`;
+	}
+
+	// Sub-0.0001 prices: expand up to 4 significant digits past the leading zeros.
+	const leadingZeros = Math.max(0, -Math.floor(Math.log10(abs)) - 1);
+	const decimals = Math.min(18, Math.max(4, leadingZeros + 4));
+	const plain = abs.toFixed(decimals).replace(/\.?0+$/, "");
+	return `${sign}${symbol}${plain}`;
 }
 
 /**
