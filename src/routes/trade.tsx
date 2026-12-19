@@ -140,9 +140,6 @@ export default function Trade() {
 	const [wsUrl, setWsUrl] = createSignal("");
 	const [loadError, setLoadError] = createSignal("");
 
-	// Live price for the selected coin, streamed over the Hyperliquid trades
-	// subscription. Cleared synchronously on market switch so the previous
-	// coin's price can never bleed into the new market's form.
 	const [livePrice, setLivePrice] = createSignal<string | null>(null);
 	const [feedLive, setFeedLive] = createSignal(false);
 
@@ -162,8 +159,6 @@ export default function Trade() {
 		() => result()?.result?.response?.data?.statuses ?? null,
 	);
 
-	// Synchronous re-entry guard: signals are microtask-batched, so two clicks in
-	// the same tick would both observe `submitting() === false`.
 	let submitLock = false;
 	let toastTimer: number | undefined;
 	let disposed = false;
@@ -171,6 +166,21 @@ export default function Trade() {
 	const selectedMarket = createMemo(
 		() => markets().find((m) => m.symbol === coin()) ?? null,
 	);
+
+	const maxLeverage = createMemo(() => selectedMarket()?.maxLeverage ?? 40);
+
+	const leveragePct = createMemo(() => {
+		const max = Math.max(2, maxLeverage());
+		const current = Math.min(max, Math.max(1, Number(leverage()) || 1));
+		return ((current - 1) / (max - 1)) * 100;
+	});
+
+	const leveragePresets = createMemo(() => {
+		const max = maxLeverage();
+		return Array.from(
+			new Set([1, 5, 10, 20, max].filter((v) => v >= 1 && v <= max)),
+		).sort((a, b) => a - b);
+	});
 
 	const displayPrice = () => {
 		const raw = livePrice() ?? selectedMarket()?.mid ?? null;
@@ -182,6 +192,17 @@ export default function Trade() {
 		const raw = livePrice() ?? selectedMarket()?.mid;
 		return raw ? `$${Number(raw).toLocaleString()}` : "—";
 	};
+
+	const notionalText = createMemo(() => {
+		const raw = size().trim();
+		const s = Number(raw);
+		const p = displayPrice();
+		if (!raw || !Number.isFinite(s) || s <= 0 || p <= 0) return "";
+		return `≈ $${(s * p).toLocaleString(undefined, {
+			minimumFractionDigits: 2,
+			maximumFractionDigits: 2,
+		})}`;
+	});
 
 	const validationError = createMemo(() => {
 		const raw = size().trim();
@@ -258,9 +279,6 @@ export default function Trade() {
 		socket.onclose = null;
 		socket.onerror = null;
 		if (socket.readyState === WebSocket.CONNECTING) {
-			// Closing a socket mid-handshake makes Chrome log "closed before the
-			// connection is established". Let it settle and close right away, so
-			// rapid market switching stays quiet in the console.
 			const drop = () => {
 				try {
 					socket.close();
@@ -285,15 +303,10 @@ export default function Trade() {
 
 		const connect = () => {
 			if (disposed || generation !== feedGeneration || !symbol) return;
-			// Hidden tabs do not need a fresh socket; visibilitychange reconnects.
 			if (document.hidden) return;
 
 			const socket = new WebSocket(url);
 			priceWs = socket;
-			// Tracked per-connection: `trades` gives the true last price, but on
-			// testnet many coins barely trade. Fall back to the per-block
-			// `activeAssetCtx` mid when no trade has landed recently, so the
-			// form never sits on a stale cached price for long.
 			let lastTradeAt = 0;
 
 			socket.onopen = () => {
@@ -333,8 +346,6 @@ export default function Trade() {
 					} else if (msg.channel === "activeAssetCtx") {
 						const ctx = msg.data?.ctx;
 						const mid = ctx?.midPx ?? ctx?.markPx;
-						// Only fill the gap when trades have gone quiet; a fresh
-						// trade is the more accurate "last price".
 						if (
 							msg.data?.coin === symbol &&
 							mid &&
@@ -345,7 +356,6 @@ export default function Trade() {
 					}
 					if (!px) return;
 					if (document.hidden) {
-						// Keep only the newest value; write once on restore.
 						pendingHiddenPrice = px;
 						return;
 					}
@@ -390,8 +400,6 @@ export default function Trade() {
 
 	const selectCoin = (symbol: string) => {
 		if (symbol === coin()) return;
-		// Invalidate in-flight callbacks and wipe the old price in the same batch
-		// as the market change, so one frame can never show the wrong coin.
 		feedGeneration += 1;
 		pendingHiddenPrice = null;
 		setLivePrice(null);
@@ -466,8 +474,6 @@ export default function Trade() {
 		};
 	});
 
-	// Rebuild the feed whenever the market or the server-provided endpoint
-	// changes. Cleanup of the previous run closes the old socket first.
 	createEffect(
 		() => ({ symbol: coin(), url: wsUrl() }),
 		({ symbol, url }) => {
@@ -486,7 +492,6 @@ export default function Trade() {
 			activeWsUrl = url;
 
 			if (!url || !symbol) return;
-			// A benign re-run (e.g. same data re-read) must not churn the socket.
 			if (
 				!isNewSymbol &&
 				!isNewUrl &&
@@ -504,8 +509,6 @@ export default function Trade() {
 		if (submitLock) return;
 		submitLock = true;
 
-		// Capture inputs synchronously so a market switch mid-flight cannot change
-		// what was submitted.
 		const symbol = coin();
 		const market = markets().find((m) => m.symbol === symbol) ?? null;
 		const rawSize = size().trim();
@@ -513,8 +516,6 @@ export default function Trade() {
 		const side = isBuy();
 		const price = displayPrice();
 
-		// Tracked outside the async body so a thrown fetch (offline, aborted,
-		// gateway HTML) can still roll the optimistic row out of "Submitting".
 		let pendingId: string | null = null;
 
 		void (async () => {
@@ -599,9 +600,6 @@ export default function Trade() {
 					showToast("error", reason);
 				}
 			} catch (e) {
-				// A dropped connection or aborted request lands here. Make it
-				// obvious the order was never delivered instead of echoing
-				// "Failed to fetch".
 				const reason =
 					e instanceof TypeError
 						? "Network error — the order was not delivered. Please retry."
@@ -628,7 +626,7 @@ export default function Trade() {
 		new Date(ts).toLocaleTimeString(undefined, { hour12: false });
 
 	return (
-		<div class="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+		<div class="max-w-2xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10">
 			<Title>Trade | Hyperliquid Terminal</Title>
 
 			<Show when={toast()}>
@@ -637,19 +635,19 @@ export default function Trade() {
 						role="status"
 						aria-live="polite"
 						class={[
-							"fixed top-20 right-4 z-50 max-w-sm w-[calc(100%-2rem)] sm:w-auto sm:min-w-72 rounded-lg border px-4 py-3 shadow-2xl backdrop-blur-md",
+							"toast-enter fixed top-20 right-4 z-50 max-w-sm w-[calc(100%-2rem)] sm:w-auto sm:min-w-72 rounded-lg border px-4 py-3 shadow-2xl backdrop-blur-md",
 							current().kind === "error"
-								? "bg-rose-950/90 border-rose-500/50 text-rose-100"
-								: "bg-emerald-950/90 border-emerald-500/50 text-emerald-100",
+								? "bg-[#1a1014]/95 border-rose-500/40 text-rose-100"
+								: "bg-[#0c1a16]/95 border-emerald-500/40 text-emerald-100",
 						]}
 					>
 						<div class="flex items-start gap-3">
-							<p class="text-xs font-mono leading-relaxed grow break-words">
+							<p class="text-xs font-mono leading-relaxed grow wrap-break-word">
 								{current().message}
 							</p>
 							<button
 								type="button"
-								class="text-[10px] uppercase tracking-widest opacity-70 hover:opacity-100"
+								class="text-[10px] uppercase tracking-widest text-slate-300/70 hover:text-white transition-colors"
 								onClick={() => setToast(null)}
 							>
 								Dismiss
@@ -659,21 +657,19 @@ export default function Trade() {
 				)}
 			</Show>
 
-			<div class="space-y-6">
-				<section class="flex items-center justify-between flex-wrap gap-3">
-					<div class="flex items-center gap-3">
-						<div class="w-1 h-1 rounded-full bg-indigo-500" />
-						<h1 class="text-xl font-semibold text-white tracking-tight">
-							Hyperliquid Order Terminal
-						</h1>
-					</div>
+			<div class="space-y-4">
+				{/* Page Header */}
+				<section class="flex items-center justify-between flex-wrap gap-3 px-0.5">
+					<h1 class="text-lg font-semibold text-slate-100 tracking-tight">
+						Order Terminal
+					</h1>
 					<Show when={network()}>
 						<span
 							class={[
 								"badge-directive",
 								network() === "Testnet"
-									? "text-amber-300 border-amber-500/40"
-									: "text-rose-300 border-rose-500/40",
+									? "text-amber-300/90 border-amber-500/30 bg-amber-500/[0.06]"
+									: "text-rose-300/90 border-rose-500/30 bg-rose-500/[0.06]",
 							]}
 						>
 							{network()} · {address().slice(0, 6)}…{address().slice(-4)}
@@ -682,55 +678,95 @@ export default function Trade() {
 				</section>
 
 				<Show when={loadError()}>
-					<div class="directive-card p-4 border-rose-500/30">
+					<div class="directive-card p-5 border-rose-500/30">
 						<p class="text-rose-300 text-sm font-mono">{loadError()}</p>
-						<p class="text-slate-400 text-xs mt-1">
-							Set <span class="font-mono">HL_PRIVATE_KEY</span> in your{" "}
-							<span class="font-mono">.env</span> file to enable trading.
+						<p class="text-[var(--color-text-secondary)] text-xs mt-1.5">
+							Set <span class="font-mono text-slate-300">HL_PRIVATE_KEY</span>{" "}
+							in your <span class="font-mono text-slate-300">.env</span> file to
+							enable trading.
 						</p>
 					</div>
 				</Show>
 
+				{/* Skeleton loader (matches card height to prevent shift) */}
 				<Show when={!loadError() && markets().length === 0}>
-					<div class="directive-card p-4">
-						<p class="text-slate-400 text-sm">Loading markets…</p>
+					<div class="directive-card p-5 sm:p-6 space-y-5">
+						<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+							<div class="space-y-2">
+								<div class="h-3 w-16 rounded terminal-skeleton" />
+								<div class="h-[42px] rounded-lg terminal-skeleton" />
+							</div>
+							<div class="space-y-2">
+								<div class="h-3 w-20 rounded terminal-skeleton" />
+								<div class="h-[42px] rounded-lg terminal-skeleton" />
+							</div>
+						</div>
+						<div class="grid grid-cols-2 gap-2.5">
+							<div class="h-11 rounded-lg terminal-skeleton" />
+							<div class="h-11 rounded-lg terminal-skeleton" />
+						</div>
+						<div class="space-y-2">
+							<div class="h-3 w-24 rounded terminal-skeleton" />
+							<div class="h-[42px] rounded-lg terminal-skeleton" />
+						</div>
+						<div class="h-11 rounded-lg terminal-skeleton" />
 					</div>
 				</Show>
 
 				<Show when={!loadError() && markets().length > 0}>
-					<div class="directive-card p-5 space-y-5">
-						{/* Coin + Price */}
+					<div class="directive-card p-5 sm:p-6 space-y-5">
+						{/* Market + Price */}
 						<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
 							<label class="block">
-								<span class="label-mono text-slate-400">Market</span>
-								<select
-									class="mt-1 w-full bg-[#0b0e14] border border-white/10 rounded-lg px-3 py-2.5 text-white font-mono text-sm focus:border-indigo-500/60 outline-none"
-									value={coin()}
-									onChange={(e) => selectCoin(e.currentTarget.value)}
-								>
-									<For each={markets()}>
-										{(m) => <option value={m.symbol}>{m.symbol}/USDC</option>}
-									</For>
-								</select>
+								<span class="label-mono text-[var(--color-text-secondary)]">
+									Market
+								</span>
+								<div class="relative mt-1.5">
+									<select
+										class="terminal-control appearance-none w-full h-[42px] pl-3.5 pr-9 font-mono text-sm cursor-pointer"
+										value={coin()}
+										onChange={(e) => selectCoin(e.currentTarget.value)}
+									>
+										<For each={markets()}>
+											{(m) => <option value={m.symbol}>{m.symbol}/USDC</option>}
+										</For>
+									</select>
+									<svg
+										class="w-3.5 h-3.5 text-slate-400 pointer-events-none absolute right-3 top-1/2 -translate-y-1/2"
+										fill="none"
+										viewBox="0 0 24 24"
+										stroke="currentColor"
+										stroke-width="2"
+										aria-hidden="true"
+									>
+										<path
+											stroke-linecap="round"
+											stroke-linejoin="round"
+											d="M19 9l-7 7-7-7"
+										/>
+									</svg>
+								</div>
 							</label>
 
 							<div class="block">
 								<div class="flex items-center justify-between gap-2">
-									<span class="label-mono text-slate-400">Last Price</span>
+									<span class="label-mono text-[var(--color-text-secondary)]">
+										Last Price
+									</span>
 									<Show
 										when={feedLive()}
 										fallback={
 											<Show when={priceText() !== "—"}>
-												<span class="flex items-center gap-1.5 text-[10px] uppercase tracking-widest text-slate-400">
+												<span class="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-slate-400">
 													<span class="inline-flex h-1.5 w-1.5 rounded-full bg-slate-500" />
 													Cached · stale
 												</span>
 											</Show>
 										}
 									>
-										<span class="flex items-center gap-1.5 text-[10px] uppercase tracking-widest text-emerald-400/80">
+										<span class="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-emerald-400">
 											<span class="relative flex h-1.5 w-1.5">
-												<span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+												<span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
 												<span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-400" />
 											</span>
 											Live
@@ -740,23 +776,23 @@ export default function Trade() {
 								<div
 									data-price={livePrice() ?? selectedMarket()?.mid ?? ""}
 									data-feed={feedLive() ? "live" : "stale"}
-									class="mt-1 w-full bg-[#0b0e14] border border-white/10 rounded-lg px-3 py-2.5 data-value text-white text-sm tabular-nums"
+									class="terminal-control mt-1.5 w-full h-[42px] px-3.5 flex items-center data-value text-white text-sm tabular-nums"
 								>
 									{priceText()}
 								</div>
 							</div>
 						</div>
 
-						{/* Side */}
-						<div class="grid grid-cols-2 gap-3">
+						{/* Side Segmented Toggle */}
+						<div class="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[var(--color-bg)] border border-[var(--color-border)]">
 							<button
 								type="button"
 								onClick={() => setIsBuy(true)}
 								class={[
-									"py-3 rounded-lg font-bold uppercase tracking-widest text-sm transition-colors",
+									"h-10 rounded-md font-semibold uppercase tracking-[0.1em] text-xs transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.99] border",
 									isBuy()
-										? "bg-emerald-600/30 border border-emerald-500/60 text-emerald-300 shadow-lg shadow-emerald-500/20"
-										: "bg-white/5 border border-white/10 text-slate-400 hover:text-slate-200",
+										? "bg-emerald-500/[0.14] border-emerald-500/45 text-emerald-300"
+										: "bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-white/[0.03]",
 								]}
 							>
 								Buy / Long
@@ -765,10 +801,10 @@ export default function Trade() {
 								type="button"
 								onClick={() => setIsBuy(false)}
 								class={[
-									"py-3 rounded-lg font-bold uppercase tracking-widest text-sm transition-colors",
+									"h-10 rounded-md font-semibold uppercase tracking-[0.1em] text-xs transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.99] border",
 									!isBuy()
-										? "bg-rose-600/30 border border-rose-500/60 text-rose-300 shadow-lg shadow-rose-500/20"
-										: "bg-white/5 border border-white/10 text-slate-400 hover:text-slate-200",
+										? "bg-rose-500/[0.14] border-rose-500/45 text-rose-300"
+										: "bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-white/[0.03]",
 								]}
 							>
 								Sell / Short
@@ -777,47 +813,83 @@ export default function Trade() {
 
 						{/* Size */}
 						<label class="block">
-							<span class="label-mono text-slate-400">
-								Size ({coin()} units)
-							</span>
+							<div class="flex items-center justify-between gap-2">
+								<span class="label-mono text-[var(--color-text-secondary)]">
+									Size ({coin()} units)
+								</span>
+								<Show when={notionalText()}>
+									<span class="font-mono text-[11px] text-slate-400 tabular-nums">
+										{notionalText()}
+									</span>
+								</Show>
+							</div>
 							<input
 								type="text"
 								inputmode="decimal"
 								autocomplete="off"
 								placeholder="0.00"
-								class="mt-1 w-full bg-[#0b0e14] border border-white/10 rounded-lg px-3 py-2.5 text-white font-mono text-sm tabular-nums outline-none focus:border-indigo-500/60"
+								class="terminal-control mt-1.5 w-full h-[42px] px-3.5 font-mono text-sm tabular-nums placeholder:text-slate-600"
 								value={size()}
 								onInput={(e) => setSize(e.currentTarget.value)}
 							/>
 							<Show
 								when={validationError()}
 								fallback={
-									<p class="mt-1 text-[10px] text-slate-500">{sizeHint()}</p>
+									<p class="mt-1.5 text-[11px] text-[var(--color-text-dim)] font-mono">
+										{sizeHint()}
+									</p>
 								}
 							>
-								<p class="mt-1 text-[11px] text-rose-300">
+								<p class="mt-1.5 text-[11px] text-rose-300">
 									{validationError()}
 								</p>
 							</Show>
 						</label>
 
-						{/* Leverage */}
-						<label class="block">
+						{/* Leverage (Custom Dark Slider + Presets) */}
+						<div class="space-y-2.5">
 							<div class="flex items-center justify-between">
-								<span class="label-mono text-slate-400">Leverage</span>
-								<span class="data-value text-indigo-300 text-sm tabular-nums">
+								<span class="label-mono text-[var(--color-text-secondary)]">
+									Leverage
+								</span>
+								<span
+									class={[
+										"data-value text-sm tabular-nums",
+										isBuy() ? "text-emerald-300" : "text-rose-300",
+									]}
+								>
 									{leverage()}x
 								</span>
 							</div>
 							<input
 								type="range"
 								min="1"
-								max={selectedMarket()?.maxLeverage ?? 40}
-								class="mt-2 w-full accent-indigo-500"
+								max={maxLeverage()}
+								aria-label="Leverage"
+								class="terminal-slider"
+								style={`--slider-pct: ${leveragePct()}%; --slider-color: ${isBuy() ? "var(--color-success)" : "var(--color-danger)"};`}
 								value={leverage()}
 								onInput={(e) => setLeverage(e.currentTarget.value)}
 							/>
-						</label>
+							<div class="flex items-center gap-1.5">
+								<For each={leveragePresets()}>
+									{(preset) => (
+										<button
+											type="button"
+											onClick={() => setLeverage(String(preset))}
+											class={[
+												"flex-1 py-1 rounded-md text-[10px] font-mono font-semibold tabular-nums border transition-[background-color,border-color,color] duration-150",
+												Number(leverage()) === preset
+													? "bg-white/[0.08] border-white/20 text-white"
+													: "bg-transparent border-[var(--color-border)] text-slate-400 hover:text-slate-200 hover:bg-white/[0.03]",
+											]}
+										>
+											{preset}x
+										</button>
+									)}
+								</For>
+							</div>
+						</div>
 
 						{/* Submit */}
 						<button
@@ -826,20 +898,25 @@ export default function Trade() {
 							aria-busy={submitting() ? "true" : undefined}
 							onClick={submit}
 							class={[
-								"w-full h-12 inline-flex items-center justify-center rounded-lg font-bold uppercase tracking-widest text-sm transition-colors",
+								"w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg font-semibold uppercase tracking-[0.12em] text-xs transition-[background-color,border-color,color,opacity,transform] duration-150 active:scale-[0.99]",
 								canSubmit()
 									? isBuy()
-										? "bg-linear-to-r from-emerald-600 to-emerald-700 text-white hover:opacity-90 shadow-lg shadow-emerald-500/20"
-										: "bg-linear-to-r from-rose-600 to-rose-700 text-white hover:opacity-90 shadow-lg shadow-rose-500/20"
-									: "bg-white/5 border border-white/10 text-slate-500 cursor-not-allowed",
+										? "bg-[#00b87a] hover:bg-[#00cc87] text-[#04140e]"
+										: "bg-[#e11d48] hover:bg-[#f43f5e] text-white"
+									: "bg-white/[0.05] border border-[var(--color-border)] text-slate-400 cursor-not-allowed",
 							]}
 						>
-							{submitting()
-								? "Placing order…"
-								: `${isBuy() ? "Buy" : "Sell"} ${coin()} @ Market`}
+							<Show when={submitting()}>
+								<span class="w-3.5 h-3.5 rounded-full border-2 border-current/30 border-t-current animate-spin" />
+							</Show>
+							<span>
+								{submitting()
+									? "Placing order…"
+									: `${isBuy() ? "Buy" : "Sell"} ${coin()} @ Market`}
+							</span>
 						</button>
 
-						<p class="text-[10px] text-slate-500 leading-relaxed">
+						<p class="text-[11px] text-[var(--color-text-dim)] leading-relaxed">
 							Market orders are executed as aggressive IOC limit orders (1%
 							price buffer). Trading involves risk — especially on leverage.
 						</p>
@@ -847,7 +924,7 @@ export default function Trade() {
 				</Show>
 
 				<Show when={orderError()}>
-					<div class="directive-card p-4 border-rose-500/30">
+					<div class="directive-card p-4 border-rose-500/30 bg-rose-500/[0.04]">
 						<p class="label-mono text-rose-400">Order rejected</p>
 						<p class="text-rose-200 text-sm font-mono mt-1 wrap-break-word">
 							{orderError()}
@@ -857,13 +934,13 @@ export default function Trade() {
 
 				<Show when={resultStatuses()}>
 					{(statuses) => (
-						<div class="directive-card p-4 border-emerald-500/30">
+						<div class="directive-card p-4 border-emerald-500/30 bg-emerald-500/[0.04]">
 							<p class="label-mono text-emerald-400">Order result</p>
 							<For each={statuses()}>
 								{(s) => {
 									if (typeof s === "string") {
 										return (
-											<div class="mt-2 text-sm font-mono text-slate-400">
+											<div class="mt-2 text-sm font-mono text-slate-300">
 												{s}
 											</div>
 										);
@@ -894,25 +971,27 @@ export default function Trade() {
 					)}
 				</Show>
 
-				{/* Session-local order journal: optimistic Submitting row, capped at 20 */}
+				{/* Session-local order journal */}
 				<Show when={recentOrders().length > 0}>
-					<div class="directive-card p-4">
+					<div class="directive-card p-4 sm:p-5">
 						<div class="flex items-center justify-between gap-3">
-							<p class="label-mono text-slate-400">Recent orders (session)</p>
-							<span class="text-[10px] text-slate-500 tabular-nums">
+							<p class="label-mono text-[var(--color-text-secondary)]">
+								Recent orders (session)
+							</p>
+							<span class="text-[11px] font-mono text-[var(--color-text-dim)] tabular-nums">
 								{recentOrders().length}/{MAX_RECENT_ORDERS}
 							</span>
 						</div>
-						<div class="mt-2 space-y-2">
+						<div class="mt-3 space-y-2">
 							<For each={recentOrders()}>
 								{(order) => (
 									<div
 										data-order-status={order.status}
-										class="grid grid-cols-[3.25rem_1fr_auto] items-start gap-2 border-t border-white/5 pt-2 first:border-0 first:pt-0"
+										class="grid grid-cols-[3.25rem_1fr_auto] items-start gap-2.5 border-t border-[var(--color-border)] pt-2.5 first:border-0 first:pt-0"
 									>
 										<span
 											class={[
-												"inline-flex items-center justify-center rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wider",
+												"inline-flex items-center justify-center rounded-md px-1.5 py-0.5 text-[10px] font-semibold tracking-wider",
 												order.isBuy
 													? "bg-emerald-500/15 text-emerald-300"
 													: "bg-rose-500/15 text-rose-300",
@@ -921,12 +1000,12 @@ export default function Trade() {
 											{order.isBuy ? "BUY" : "SELL"}
 										</span>
 										<div class="min-w-0">
-											<div class="text-sm text-white font-mono tabular-nums">
+											<div class="text-sm text-slate-100 font-mono tabular-nums">
 												{order.coin} · {order.size} @ {order.leverage}x
 											</div>
 											<div
 												class={[
-													"text-[11px] font-mono tabular-nums break-words",
+													"text-[11px] font-mono tabular-nums wrap-break-word",
 													order.status === "accepted"
 														? "text-emerald-300"
 														: order.status === "failed"
@@ -937,12 +1016,12 @@ export default function Trade() {
 												{order.summary}
 											</div>
 											<Show when={order.reason}>
-												<div class="text-[11px] text-rose-300/90 font-mono break-words">
+												<div class="text-[11px] text-rose-300/90 font-mono wrap-break-word">
 													{order.reason}
 												</div>
 											</Show>
 										</div>
-										<span class="text-[10px] text-slate-500 font-mono tabular-nums">
+										<span class="text-[10px] text-[var(--color-text-dim)] font-mono tabular-nums">
 											{formatTime(order.createdAt)}
 										</span>
 									</div>

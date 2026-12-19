@@ -18,16 +18,16 @@ interface ChannelPalette {
 
 const CHANNEL_PALETTE: Record<SRChannelKind, ChannelPalette> = {
 	resistance: {
-		fill: "rgba(239, 68, 68, 0.18)",
-		border: "rgba(239, 68, 68, 0.72)",
+		fill: "rgba(241, 61, 94, 0.14)",
+		border: "rgba(241, 61, 94, 0.58)",
 	},
 	support: {
-		fill: "rgba(34, 197, 94, 0.18)",
-		border: "rgba(34, 197, 94, 0.72)",
+		fill: "rgba(0, 214, 143, 0.14)",
+		border: "rgba(0, 214, 143, 0.58)",
 	},
 	inside: {
-		fill: "rgba(148, 163, 184, 0.18)",
-		border: "rgba(148, 163, 184, 0.65)",
+		fill: "rgba(148, 163, 184, 0.12)",
+		border: "rgba(148, 163, 184, 0.5)",
 	},
 };
 

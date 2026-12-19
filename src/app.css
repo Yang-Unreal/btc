@@ -13,8 +13,8 @@
 	src: url("./assets/fonts/inter-latin-var.woff2") format("woff2");
 	unicode-range:
 		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
-		U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212,
-		U+2215, U+FEFF, U+FFFD;
+		U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+		U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 @font-face {
@@ -25,35 +25,48 @@
 	src: url("./assets/fonts/jetbrains-mono-latin-var.woff2") format("woff2");
 	unicode-range:
 		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
-		U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212,
-		U+2215, U+FEFF, U+FFFD;
+		U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+		U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 :root {
-	/* Palette */
-	/* Kraken Pro Palette */
-	--color-bg: #0b0a1a; /* Deep Purple-Black */
-	--color-surface: #05051a; /* Darker UI Panels */
-	--color-surface-elevated: #1c1b33;
-	--color-border: #25244a;
-	--color-border-strong: #3d3b66;
-	--color-text-primary: #ffffff;
-	--color-text-secondary: #a0a0b8;
-	--color-text-dim: #6b6b8f;
+	color-scheme: dark;
 
-	/* Kraken Pro Brand Colors */
-	--color-accent: #882ff2; /* Signature Purple */
-	--color-success: #00f3ab; /* Kraken Green */
-	--color-danger: #f12d59; /* Kraken Red */
+	/* Unified Pro Terminal Palette */
+	--color-bg: #08090d;
+	--color-surface: #0e1017;
+	--color-surface-subtle: #12151e;
+	--color-surface-elevated: #171a24;
+	--color-surface-hover: #1d212e;
+	--color-border: rgba(255, 255, 255, 0.08);
+	--color-border-strong: rgba(255, 255, 255, 0.14);
+	--color-text-primary: #f1f5f9;
+	--color-text-secondary: #9aa3b5;
+	--color-text-dim: #6f788c;
 
+	/* Restrained Semantic Accents */
+	--color-accent: #6366f1;
+	--color-accent-hover: #5558e6;
+	--color-accent-soft: rgba(99, 102, 241, 0.14);
+	--color-success: #00d68f;
+	--color-success-soft: rgba(0, 214, 143, 0.14);
+	--color-danger: #f13d5e;
+	--color-danger-soft: rgba(241, 61, 94, 0.14);
+	--color-warning: #f59e0b;
+
+	/* Motion Tokens (GPU-composited only) */
+	--ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 	--ease-productive: cubic-bezier(0.2, 0, 0.38, 0.9);
 	--ease-expressive: cubic-bezier(0.4, 0.14, 0.3, 1);
+	--duration-fast: 140ms;
+	--duration-panel: 180ms;
 
 	scrollbar-gutter: stable;
 }
 
 html {
 	scroll-padding-top: 5rem;
+	background-color: var(--color-bg);
 }
 
 body {
@@ -63,42 +76,212 @@ body {
 	-webkit-font-smoothing: antialiased;
 	-moz-osx-font-smoothing: grayscale;
 	min-height: 100vh;
-	/* Every number in this terminal ticks: tabular figures keep every digit the
-	   same width so a price change never reflows the row it lives in. */
 	font-variant-numeric: tabular-nums;
-
-	/* Subtle pattern */
 	background-image:
-		linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
-		linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+		linear-gradient(rgba(255, 255, 255, 0.015) 1px, transparent 1px),
+		linear-gradient(90deg, rgba(255, 255, 255, 0.015) 1px, transparent 1px);
 	background-size: 32px 32px;
 }
 
-/* `dvh` follows the mobile URL bar as it hides and shows; the `vh` values above
-   and below stay as the fallback. Kept in @supports blocks so each height is
-   declared once instead of duplicated. */
 @supports (height: 100dvh) {
 	body {
 		min-height: 100dvh;
 	}
 }
 
-/* Card Styling - Removing noisy borders if not hovered */
+/* Unified focus ring — replaces harsh browser white outlines */
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+	outline: none;
+	box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.48);
+}
+
+/* Unified Card Surface */
 .directive-card {
 	background: var(--color-surface);
 	border: 1px solid var(--color-border);
+	border-radius: 12px;
 	transition:
-		border-color 0.2s var(--ease-expressive),
-		background-color 0.2s var(--ease-expressive);
-	overflow: hidden; /* Ensure rounded corners clip content */
+		border-color var(--duration-fast) var(--ease-out),
+		background-color var(--duration-fast) var(--ease-out);
+	overflow: hidden;
 }
+
 .directive-card:hover {
 	border-color: var(--color-border-strong);
 }
 
-/* Chart viewport: `dvh` tracks the mobile URL bar, `vh` stays as the fallback
-   for browsers without it. Used by both the chart and its skeleton so the swap
-   keeps the same height. */
+/* Unified Dark Form Controls */
+.terminal-control {
+	background: var(--color-bg);
+	border: 1px solid var(--color-border);
+	border-radius: 8px;
+	color: var(--color-text-primary);
+	transition:
+		border-color var(--duration-fast) var(--ease-out),
+		background-color var(--duration-fast) var(--ease-out);
+}
+
+.terminal-control:hover {
+	border-color: var(--color-border-strong);
+}
+
+.terminal-control:focus {
+	outline: none;
+	border-color: rgba(99, 102, 241, 0.65);
+}
+
+/* Custom dark hairline checkbox (replaces glaring white OS checkbox) */
+.terminal-checkbox {
+	appearance: none;
+	-webkit-appearance: none;
+	position: relative;
+	display: inline-grid;
+	place-content: center;
+	width: 15px;
+	height: 15px;
+	border-radius: 4px;
+	border: 1px solid rgba(255, 255, 255, 0.22);
+	background: rgba(255, 255, 255, 0.03);
+	cursor: pointer;
+	flex-shrink: 0;
+	transition:
+		background-color var(--duration-fast) var(--ease-out),
+		border-color var(--duration-fast) var(--ease-out),
+		transform var(--duration-fast) var(--ease-out);
+}
+
+.terminal-checkbox:hover {
+	border-color: rgba(255, 255, 255, 0.4);
+	background: rgba(255, 255, 255, 0.06);
+}
+
+.terminal-checkbox:checked {
+	background-color: var(--color-accent);
+	border-color: var(--color-accent);
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-6.5'/%3E%3C/svg%3E");
+	background-size: 11px 11px;
+	background-position: center;
+	background-repeat: no-repeat;
+}
+
+.terminal-checkbox:active {
+	transform: scale(0.92);
+}
+
+/* Custom dark range slider (replaces native white range track) */
+.terminal-slider {
+	--slider-pct: 25%;
+	--slider-color: var(--color-accent);
+	appearance: none;
+	-webkit-appearance: none;
+	width: 100%;
+	height: 6px;
+	border-radius: 9999px;
+	background: linear-gradient(
+		90deg,
+		var(--slider-color) 0%,
+		var(--slider-color) var(--slider-pct),
+		rgba(255, 255, 255, 0.1) var(--slider-pct),
+		rgba(255, 255, 255, 0.1) 100%
+	);
+	cursor: pointer;
+}
+
+.terminal-slider::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	appearance: none;
+	width: 16px;
+	height: 16px;
+	border-radius: 9999px;
+	background: #f8fafc;
+	border: 2px solid var(--slider-color);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+	transition: transform var(--duration-fast) var(--ease-out);
+}
+
+.terminal-slider::-webkit-slider-thumb:hover {
+	transform: scale(1.12);
+}
+
+.terminal-slider::-webkit-slider-thumb:active {
+	transform: scale(1.04);
+}
+
+.terminal-slider::-moz-range-track {
+	height: 6px;
+	border-radius: 9999px;
+	background: transparent;
+}
+
+.terminal-slider::-moz-range-thumb {
+	width: 16px;
+	height: 16px;
+	border-radius: 9999px;
+	background: #f8fafc;
+	border: 2px solid var(--slider-color);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+	transition: transform var(--duration-fast) var(--ease-out);
+}
+
+/* Smooth GPU-composited dropdown/panel & toast entrance */
+.panel-enter {
+	animation: panel-enter var(--duration-panel) var(--ease-out) both;
+}
+
+@keyframes panel-enter {
+	from {
+		opacity: 0;
+		transform: translateY(-4px) scale(0.99);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+}
+
+.toast-enter {
+	animation: toast-enter 200ms var(--ease-out) both;
+}
+
+@keyframes toast-enter {
+	from {
+		opacity: 0;
+		transform: translateY(-6px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+/* Quiet GPU shimmer skeleton */
+.terminal-skeleton {
+	position: relative;
+	overflow: hidden;
+	background: rgba(255, 255, 255, 0.04);
+}
+
+.terminal-skeleton::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	transform: translateX(-100%);
+	background: linear-gradient(
+		90deg,
+		transparent 0%,
+		rgba(255, 255, 255, 0.05) 50%,
+		transparent 100%
+	);
+	animation: terminal-shimmer 1.6s var(--ease-productive) infinite;
+}
+
+@keyframes terminal-shimmer {
+	to {
+		transform: translateX(100%);
+	}
+}
+
+/* Chart viewport: `dvh` tracks the mobile URL bar, `vh` stays as fallback. */
 .chart-viewport {
 	height: calc(100vh - 10rem);
 }
@@ -109,10 +292,7 @@ body {
 	}
 }
 
-/* The chart card renders its own toolbar, but the card itself is client-only,
-   so the placeholder has to reserve the toolbar's height too. Measured from the
-   real header (compact: three rows, 148px; from `sm` up: one 42px row). Keep in
-   sync with BTCChart's header rows. */
+/* Keep in sync with BTCChart's header rows for zero CLS. */
 .chart-header-placeholder {
 	height: 148px;
 }
@@ -131,16 +311,16 @@ body {
 .label-mono {
 	font-family: "JetBrains Mono", monospace;
 	text-transform: uppercase;
-	letter-spacing: 0.05em;
-	font-weight: 500; /* Reduced from 700 for cleaner look */
-	font-size: 0.625rem; /* 10px */
+	letter-spacing: 0.06em;
+	font-weight: 500;
+	font-size: 0.625rem;
 }
 
 .data-value {
 	font-family: "JetBrains Mono", monospace;
 	font-variant-numeric: tabular-nums;
-	font-weight: 600; /* Standardized weight */
-	letter-spacing: -0.02em;
+	font-weight: 600;
+	letter-spacing: -0.015em;
 }
 
 /* Scrollbars */
@@ -160,30 +340,29 @@ body {
 	background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-	background: var(--color-surface-elevated);
+	background: rgba(255, 255, 255, 0.12);
 	border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-	background: var(--color-border-strong);
+	background: rgba(255, 255, 255, 0.22);
 }
 
 /* Badges */
 .badge-directive {
 	display: inline-flex;
 	align-items: center;
-	padding: 2px 6px;
+	padding: 3px 8px;
 	border: 1px solid var(--color-border-strong);
 	font-family: "JetBrains Mono", monospace;
 	font-size: 10px;
-	font-weight: 600; /* Reduced from 800 */
+	font-weight: 600;
 	text-transform: uppercase;
 	letter-spacing: 0.05em;
-	background: rgba(255, 255, 255, 0.02);
-	border-radius: 4px;
+	background: rgba(255, 255, 255, 0.03);
+	border-radius: 6px;
 }
 
-/* Route progress: a 2px hairline under the sticky nav, shown only when a
-   navigation is genuinely slow. It is fixed, so the shell never shifts. */
+/* Route progress: 2px hairline under the sticky nav */
 .route-progress {
 	position: fixed;
 	top: 4rem;
@@ -205,14 +384,14 @@ body {
 	content: "";
 	position: absolute;
 	inset: 0 auto 0 0;
-	width: 40%;
+	width: 38%;
 	background: linear-gradient(
 		90deg,
 		transparent,
 		var(--color-accent),
 		var(--color-success)
 	);
-	animation: route-progress-slide 1100ms var(--ease-productive) infinite;
+	animation: route-progress-slide 1050ms var(--ease-productive) infinite;
 }
 
 @keyframes route-progress-slide {
@@ -220,23 +399,19 @@ body {
 		transform: translateX(-100%);
 	}
 	to {
-		transform: translateX(350%);
+		transform: translateX(360%);
 	}
 }
 
-/* Motion budget: transitions are scoped to the properties that actually change
-   (colour, transform, opacity) so the compositor does the work. Users who ask
-   for less motion get none of it; the progress bar degrades to a hairline.
-
-   These rules are unlayered, so they already win over Tailwind's `@layer
-   utilities` without `!important`. The two selectors carrying transitions of
-   their own are listed so they are covered at equal specificity as well. */
 @media (prefers-reduced-motion: reduce) {
 	*,
 	*::before,
 	*::after,
 	.directive-card,
-	.route-progress {
+	.route-progress,
+	.panel-enter,
+	.toast-enter,
+	.terminal-skeleton::after {
 		animation-duration: 1ms;
 		animation-iteration-count: 1;
 		transition-duration: 1ms;
@@ -247,6 +422,11 @@ body {
 	.route-progress::after {
 		animation: none;
 		width: 100%;
-		opacity: 0.55;
+		opacity: 0.5;
+	}
+
+	.terminal-skeleton::after {
+		animation: none;
+		display: none;
 	}
 }

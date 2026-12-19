@@ -77,8 +77,6 @@ const normalizeIndicators = (raw: unknown): Record<string, boolean> => {
 	for (const key of INDICATOR_KEYS) {
 		if (typeof source[key] === "boolean") next[key] = source[key];
 	}
-	// Ignore stale keys from older snapshots so legacy settings hydrate cleanly
-	// with the current indicator defaults.
 	return next;
 };
 
@@ -132,11 +130,9 @@ const sanitizeFavoriteAssets = (value: unknown): string[] => {
 const STAR_PATH =
 	"M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z";
 
-/**
- * Close a socket without the browser's "closed before the connection is
- * established" console warning: one still handshaking is closed as soon as it
- * settles instead of being aborted mid-connect.
- */
+const VOLUME_UP_COLOR = "rgba(0, 214, 143, 0.42)";
+const VOLUME_DOWN_COLOR = "rgba(241, 61, 94, 0.42)";
+
 const closeSocketQuietly = (socket: WebSocket | undefined) => {
 	if (!socket) return;
 	if (socket.readyState === WebSocket.CONNECTING) {
@@ -158,8 +154,6 @@ const closeSocketQuietly = (socket: WebSocket | undefined) => {
 	}
 };
 
-// Latest-window snapshots contain an in-progress candle. Keep the client copy
-// short and still validate the time bucket before reusing it.
 const HISTORY_CACHE_TTL_MS = 12 * 1000;
 const HISTORY_CACHE_MAX_ENTRIES = 12;
 const TAIL_SYNC_BARS = 200;
@@ -187,11 +181,6 @@ const sameCandle = (a: BTCData, b: BTCData) =>
 	a.close === b.close &&
 	(a.volume ?? 0) === (b.volume ?? 0);
 
-/**
- * Merge a REST tail refresh into local candles. REST rows win for older bars
- * (correcting stale snapshot closes and inserting gaps); a live WS update on
- * the last bar is kept when it arrived while the request was in flight.
- */
 const mergeTailCandles = (
 	local: readonly BTCData[],
 	incoming: readonly BTCData[],
@@ -281,7 +270,6 @@ const readHistoryCache = (key: string) => {
 	if (!entry || !Array.isArray(entry.data) || entry.data.length === 0) {
 		return undefined;
 	}
-	// Refresh recency so the LRU keeps recently viewed markets.
 	historyCache.delete(key);
 	historyCache.set(key, entry);
 	return entry;
@@ -296,8 +284,6 @@ const trimHistoryCache = () => {
 };
 
 const writeHistoryCache = (key: string, data: BTCData[]) => {
-	// Never cache failures or empty responses; the stored snapshot is cloned
-	// so live WebSocket mutations of `btcData` cannot corrupt the cache.
 	if (!Array.isArray(data) || data.length === 0) return;
 	const snapshot = cloneCandles(data);
 	historyCache.delete(key);
@@ -321,24 +307,24 @@ const refreshHistoryCacheTail = (key: string, incoming: BTCData[]) => {
 };
 
 const IconPulse = () => (
-	<span class="relative flex h-2.5 w-2.5 mr-2">
-		<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-		<span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+	<span class="relative flex h-2 w-2 mr-1.5" title="Live connected">
+		<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60" />
+		<span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
 	</span>
 );
 
 const IconWifiOff = () => (
 	<svg
-		class="w-4 h-4 text-gray-400 mr-2"
+		class="w-3.5 h-3.5 text-slate-400 mr-1.5"
 		fill="none"
 		viewBox="0 0 24 24"
 		stroke="currentColor"
+		stroke-width="2"
 	>
 		<title>Offline</title>
 		<path
 			stroke-linecap="round"
 			stroke-linejoin="round"
-			stroke-width="2"
 			d="M6 18L18 6M6 6l12 12"
 		/>
 	</svg>
@@ -346,18 +332,14 @@ const IconWifiOff = () => (
 
 const IconChevronDown = () => (
 	<svg
-		class="w-4 h-4 ml-1"
+		class="w-3.5 h-3.5 ml-0.5 text-slate-400"
 		fill="none"
 		viewBox="0 0 24 24"
 		stroke="currentColor"
+		stroke-width="2"
 	>
 		<title>Expand</title>
-		<path
-			stroke-linecap="round"
-			stroke-linejoin="round"
-			stroke-width="2"
-			d="M19 9l-7 7-7-7"
-		/>
+		<path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
 	</svg>
 );
 
@@ -387,11 +369,7 @@ export default function BTCChart() {
 	let lastLiveBarTs = 0;
 	let wsUpdateSeq = 0;
 
-	// Live candle stream is kept in a plain array: every existing reader used
-	// untrack(btcData()), so the signal only caused a full 3000-item copy per tick.
 	let btcData: BTCData[] = [];
-	// Wall-clock data generation, bumped on every symbol/interval reset so stale
-	// pagination responses and socket callbacks can be dropped.
 	let dataGeneration = 0;
 	let loadMoreAbort: AbortController | undefined;
 	let tailSyncAbort: AbortController | undefined;
@@ -401,7 +379,6 @@ export default function BTCChart() {
 	let indicatorRafId: number | null = null;
 	let errorScope: "history" | "pagination" = "history";
 
-	// Coalesce all chart work triggered by socket messages into one frame.
 	let liveFlushHandle: number | null = null;
 	let liveFlushMode: "raf" | "timeout" | null = null;
 	let liveDirty = false;
@@ -411,13 +388,8 @@ export default function BTCChart() {
 	const [error, setError] = createSignal<string | null>(null);
 	const [historyRetry, setHistoryRetry] = createSignal(0);
 
-	// Volume tracking for aggregated intervals
 	const lastSubVols = new Map<number, number>();
 
-	// Last known settings, read synchronously from the client snapshot. This
-	// chart is `clientOnly`, so seeding its first render from here cannot
-	// desync hydration - it just saves the wasted "default interval, then the
-	// real one" history pair on every visit.
 	const bootSettings = readSettingsSnapshot();
 	const bootInterval = isInterval(bootSettings?.interval)
 		? bootSettings.interval
@@ -437,8 +409,6 @@ export default function BTCChart() {
 		} catch {
 			// ignore
 		}
-		// No local choice yet (or storage blocked): the snapshot already knows
-		// the saved market, which saves the first `/api/history` round trip.
 		const snapshotAsset = SUPPORTED_ASSETS.find(
 			(a) => a.symbol === bootSettings?.activeAsset,
 		);
@@ -446,12 +416,8 @@ export default function BTCChart() {
 	})();
 
 	const [activeAsset, setActiveAsset] = createSignal<AssetConfig>(initialAsset);
-	// Overlays only. The layout itself is chosen in CSS (`sm:`), but the asset and
-	// interval menus are big enough that mounting the hidden copy too would double
-	// their DOM, so the panel is still gated by the breakpoint.
 	const [isCompact, setIsCompact] = createSignal(false);
 
-	// Dropdown States
 	const [showAssetMenu, setShowAssetMenu] = createSignal(false);
 	const [assetSearchQuery, setAssetSearchQuery] = createSignal("");
 	const [showIndicatorMenu, setShowIndicatorMenu] = createSignal(false);
@@ -517,8 +483,6 @@ export default function BTCChart() {
 			next.length === prev.length && next.every((s, i) => s === prev[i]);
 		if (unchanged) return;
 
-		// Optimistic, synchronous UI + local persistence. The server response
-		// only confirms this write; a failure rolls the same snapshot back.
 		setFavoriteAssets(next);
 		writeFavoriteAssetsLocal(next);
 		primeSettings({ favoriteAssets: next });
@@ -557,9 +521,6 @@ export default function BTCChart() {
 		primeSettings({ favoriteAssets: next });
 	};
 
-	// The asset menu holds 90+ rows; filtering it inline in JSX re-read the query
-	// (and rebuilt a fresh array) for every row on every keystroke. One memo per
-	// concern computes it once per change, and the menu only mounts while open.
 	const assetQuery = createMemo(() => assetSearchQuery().trim().toLowerCase());
 	const visibleAssets = createMemo(() => {
 		const query = assetQuery();
@@ -608,8 +569,6 @@ export default function BTCChart() {
 		persistFavoriteAssets(next, current);
 	};
 
-	// Pointer-events drag state for the FAVORITES section (works on touch too;
-	// HTML5 drag-and-drop alone never fires on mobile).
 	const [draggingAsset, setDraggingAsset] = createSignal<string | null>(null);
 	const [dragOverAsset, setDragOverAsset] = createSignal<string | null>(null);
 	const [dragOffsetY, setDragOffsetY] = createSignal(0);
@@ -698,7 +657,6 @@ export default function BTCChart() {
 		const target = drag.target;
 		clearAssetDragState();
 		if (!moved) return;
-		// The pointerup that concludes a drag must not select a market.
 		suppressAssetClickUntil = Date.now() + 300;
 		if (!target || target === symbol) return;
 		const current = getFavoriteAssets();
@@ -765,14 +723,9 @@ export default function BTCChart() {
 		normalizeIndicators(bootSettings?.indicators),
 	);
 
-	// Track initial settings load to prevent layout shift
 	const [settingsLoaded, setSettingsLoaded] = createSignal(false);
-	// False until the saved interval is known: a first visit has no snapshot, so
-	// the chart waits for the (shared) settings response instead of loading
-	// history twice with two different intervals.
 	const [settingsReady, setSettingsReady] = createSignal(bootSettings !== null);
 
-	// Favorite intervals
 	const [favoriteIntervals, setFavoriteIntervals] = createSignal<Interval[]>(
 		bootFavorites.length > 0 ? bootFavorites : ["4h"],
 	);
@@ -798,8 +751,6 @@ export default function BTCChart() {
 			if (!open) return;
 			const handler = (e: MouseEvent) => {
 				const target = e.target as Node;
-				// Both headers stay mounted, so containment is checked against
-				// both wrappers instead of one shared ref.
 				const inside =
 					(compactIntervalRef?.contains(target) ?? false) ||
 					(wideIntervalRef?.contains(target) ?? false);
@@ -812,19 +763,14 @@ export default function BTCChart() {
 		},
 	);
 
-	// Persistence: Fetch initial indicators & settings
 	onSettled(() => {
 		void (async () => {
 			try {
-				// Shared, deduplicated client cache: the nav bar asks for the same
-				// payload, so this is still a single request per boot.
 				const settingsData = await getSettings();
 
 				if (settingsData.indicators) {
 					const normalized = normalizeIndicators(settingsData.indicators);
 					setIndicators(normalized);
-					// Drop stale keys from older snapshots while keeping the boot
-					// snapshot in sync with the normalized indicator state.
 					primeSettings({ indicators: normalized });
 				}
 				if (settingsData.activeAsset) {
@@ -844,9 +790,6 @@ export default function BTCChart() {
 				if (Array.isArray(settingsData.favoriteAssets)) {
 					applyLoadedFavoriteAssets(settingsData.favoriteAssets);
 				} else {
-					// Legacy rows have no ordered favorite_assets JSON yet: migrate
-					// their favorite markets from the old table without writing a
-					// POST back during the first render.
 					const favoritesRes = await fetch("/api/favorites").catch(() => null);
 					if (favoritesRes?.ok) {
 						const favData = await favoritesRes.json();
@@ -858,17 +801,12 @@ export default function BTCChart() {
 			} catch (e) {
 				console.error("Failed to load settings from DB", e);
 			} finally {
-				// Release the first history request even if the fetch failed, so a
-				// broken settings endpoint can never leave the chart blank.
 				setSettingsReady(true);
 				setSettingsLoaded(true);
 			}
 		})();
 	});
 
-	// Persistence: Save settings when changed (only after loading is complete).
-	// The first effect run after load records the saved state instead of POSTing
-	// it back: every page load used to write the same three fields to a remote DB.
 	let persistedSettings: string | null = null;
 	createEffect(
 		() => ({
@@ -884,8 +822,6 @@ export default function BTCChart() {
 				currentInterval,
 				currentAssetSymbol,
 			]);
-			// First run after load: this is the value we just read from the DB,
-			// so record it instead of writing it straight back.
 			if (persistedSettings === null) {
 				persistedSettings = signature;
 				return;
@@ -909,7 +845,6 @@ export default function BTCChart() {
 		},
 	);
 
-	// Persistence: Save favorite intervals when changed
 	let persistedFavorites: string | null = null;
 	createEffect(
 		() => ({
@@ -938,8 +873,6 @@ export default function BTCChart() {
 		},
 	);
 
-	// Persistence: remember the selected market locally + in the boot snapshot,
-	// so the next visit paints the right chart without a settings round trip.
 	createEffect(
 		() => ({ loaded: settingsLoaded(), symbol: activeAsset().symbol }),
 		({ loaded, symbol }) => {
@@ -959,15 +892,15 @@ export default function BTCChart() {
 		{
 			key: "volume",
 			label: "Volume",
-			color: "bg-teal-500/50",
-			textColor: "text-teal-400",
-			borderColor: "border-teal-500/20",
+			color: "bg-emerald-400/70",
+			textColor: "text-emerald-300",
+			borderColor: "border-emerald-500/20",
 		},
 		{
 			key: "srChannel",
 			label: "SR Channel",
-			color: "bg-sky-500/70",
-			textColor: "text-sky-400",
+			color: "bg-sky-400/80",
+			textColor: "text-sky-300",
 			borderColor: "border-sky-500/20",
 		},
 	];
@@ -1062,11 +995,6 @@ export default function BTCChart() {
 		return nextTs - previousTs > intervalSeconds;
 	};
 
-	/**
-	 * Number of bars that are closed at the end of `data`. Pivots only depend on
-	 * closed candles, so realtime ticks on the current candle never trigger a
-	 * full SR channel rescan.
-	 */
 	const getStableCount = (data: BTCData[]) => {
 		if (data.length < 2) return data.length;
 		const lastTime = data[data.length - 1].time as number;
@@ -1097,12 +1025,6 @@ export default function BTCChart() {
 		srChannelPrimitive?.clear();
 	};
 
-	/**
-	 * Keep the SR Channel primitive in sync with the current bars.
-	 * - Indicator off: detach the primitive and do zero computation.
-	 * - Same closed-candle structure: only reclassify <= 6 channels in O(1).
-	 * - New history / pagination / closed candle: recompute the channel levels.
-	 */
 	const syncSRChannels = (data: BTCData[], forceRecompute = false) => {
 		const enabled = !!untrack(() => indicators()).srChannel;
 		if (!enabled) {
@@ -1153,7 +1075,6 @@ export default function BTCChart() {
 		}
 	};
 
-	// --- Modified Fetch History ---
 	const fetchHistoricalData = async (
 		activeInterval: Interval,
 		currency: string,
@@ -1260,7 +1181,6 @@ export default function BTCChart() {
 		}
 	};
 
-	/** Fetch history with one short-backoff retry for transient failures. */
 	const fetchHistoryWithRetry = async (
 		activeInterval: Interval,
 		assetSymbol: string,
@@ -1276,8 +1196,6 @@ export default function BTCChart() {
 					assetSymbol,
 					{ toTimestamp, signal },
 				);
-				// Initial loads must produce candles; an empty page is a
-				// transient failure, never a valid blank chart.
 				if (toTimestamp === undefined && result.data.length === 0) {
 					throw new Error(`No market data returned for ${assetSymbol}`);
 				}
@@ -1295,7 +1213,6 @@ export default function BTCChart() {
 			: new Error(`Failed to load ${assetSymbol} history`);
 	};
 
-	// --- Fetch More Historical Data (Infinite Scroll) ---
 	let loadMoreTimer: ReturnType<typeof setTimeout> | null = null;
 	const fetchMoreHistoricalData = async () => {
 		if (loadingMoreRef) return;
@@ -1333,7 +1250,6 @@ export default function BTCChart() {
 			);
 			const olderData = olderResult.data;
 
-			// Symbol/interval changed while paging: discard the stale response.
 			if (controller.signal.aborted || generation !== dataGeneration) {
 				return;
 			}
@@ -1363,10 +1279,7 @@ export default function BTCChart() {
 				const volumeData = mergedData.map((d) => ({
 					time: d.time,
 					value: d.volume || 0,
-					color:
-						d.close >= d.open
-							? "rgba(0, 243, 171, 0.5)"
-							: "rgba(241, 45, 89, 0.5)",
+					color: d.close >= d.open ? VOLUME_UP_COLOR : VOLUME_DOWN_COLOR,
 				}));
 				volumeSeries.setData(volumeData);
 			}
@@ -1388,7 +1301,6 @@ export default function BTCChart() {
 		}
 	};
 
-	// --- Coalesced live updates (one frame = at most one legend/SR pass) ---
 	const flushLiveUpdate = () => {
 		liveFlushHandle = null;
 		liveFlushMode = null;
@@ -1400,8 +1312,6 @@ export default function BTCChart() {
 	const scheduleLiveUpdate = () => {
 		liveDirty = true;
 		if (liveFlushHandle !== null) return;
-		// Hidden tabs pause rAF; fall back to a timer so state stays fresh and the
-		// tab does not accumulate thousands of pending frames.
 		if (document.hidden) {
 			liveFlushMode = "timeout";
 			liveFlushHandle = window.setTimeout(flushLiveUpdate, 250);
@@ -1427,7 +1337,6 @@ export default function BTCChart() {
 		controller?.abort();
 	};
 
-	// --- Tail history recovery (WS reconnect / gap / stale snapshot) ---
 	const syncHistoryTail = async () => {
 		if (disposed) return;
 		if (tailSyncInFlight) {
@@ -1486,8 +1395,6 @@ export default function BTCChart() {
 			);
 			if (!merged) return;
 
-			// series.update() cannot modify an older bar: rebuild the series via
-			// setData and keep the user's current logical viewport stable.
 			const timeScale = chart?.timeScale();
 			const visibleRange = timeScale?.getVisibleLogicalRange();
 			candlestickSeries.setData(merged);
@@ -1496,10 +1403,7 @@ export default function BTCChart() {
 					merged.map((d) => ({
 						time: d.time,
 						value: d.volume || 0,
-						color:
-							d.close >= d.open
-								? "rgba(0, 243, 171, 0.5)"
-								: "rgba(241, 45, 89, 0.5)",
+						color: d.close >= d.open ? VOLUME_UP_COLOR : VOLUME_DOWN_COLOR,
 					})),
 				);
 			}
@@ -1518,7 +1422,6 @@ export default function BTCChart() {
 			updateLegendToLatest(merged);
 		} catch (err) {
 			if (controller.signal.aborted || isAbortError(err)) return;
-			// Tail recovery is best effort: keep the live stream running.
 		} finally {
 			if (tailSyncAbort === controller) {
 				tailSyncAbort = undefined;
@@ -1531,7 +1434,6 @@ export default function BTCChart() {
 		}
 	};
 
-	// --- Hyperliquid WebSocket Connection ---
 	const clearWsReconnect = () => {
 		if (wsReconnectTimer === undefined) return;
 		window.clearTimeout(wsReconnectTimer);
@@ -1566,8 +1468,6 @@ export default function BTCChart() {
 			if (disposed) return;
 			const currentInterval = untrack(() => interval());
 			const currentAsset = untrack(() => activeAsset());
-			// Only reconnect for the dataset currently on screen; a pending or
-			// failed switch will reconnect itself when history succeeds.
 			if (
 				lastLoadedSymbol !== currentAsset.symbol ||
 				lastLoadedInterval !== currentInterval
@@ -1659,7 +1559,6 @@ export default function BTCChart() {
 					socket.send(JSON.stringify({ method: "ping" }));
 			}, 30_000);
 			if (isReconnect) {
-				// Backfill closes/gaps missed while the socket was down.
 				void syncHistoryTail();
 			}
 		};
@@ -1692,7 +1591,6 @@ export default function BTCChart() {
 					Array.isArray(msg.data) &&
 					msg.data.length > 0
 				) {
-					// Ignore trades from a symbol that is no longer rendered.
 					if (
 						wsCurrentAssetSymbol !== coin ||
 						assetConfig.symbol !== untrack(() => activeAsset().symbol)
@@ -1712,8 +1610,6 @@ export default function BTCChart() {
 
 				if (msg.channel === "candle" && msg.data && candlestickSeries) {
 					const currentInterval = untrack(() => interval());
-					// Drop live candles while the chart is switching markets/intervals,
-					// or when a socket still references a stale subscription.
 					if (
 						wsCurrentChartInterval !== currentInterval ||
 						lastLoadedInterval !== currentInterval ||
@@ -1765,15 +1661,11 @@ export default function BTCChart() {
 							ts = (first.getTime() / 1000) as UTCTimestamp;
 						}
 
-						// Series.update can only move forward or update the last bar;
-						// older/out-of-order WS messages are dropped safely.
 						if (ts < lastKnownTs) continue;
 						if (ts > lastKnownTs && lastKnownTs > 0) {
 							if (hasCandleGap(lastKnownTs, ts, chartInterval)) {
 								tailSyncNeeded = true;
 							}
-							// The previous bar came from a history snapshot rather than
-							// live WS ticks: refresh its final close via a tail sync.
 							if (lastKnownTs !== lastLiveBarTs) {
 								tailSyncNeeded = true;
 							}
@@ -1821,13 +1713,11 @@ export default function BTCChart() {
 									value: newData.volume,
 									color:
 										newData.close >= newData.open
-											? "rgba(0, 243, 171, 0.5)"
-											: "rgba(241, 45, 89, 0.5)",
+											? VOLUME_UP_COLOR
+											: VOLUME_DOWN_COLOR,
 								});
 							}
 						} catch (err) {
-							// Boundary timestamp collision with the series' latest bar:
-							// skip this tick instead of breaking the stream.
 							if (
 								err instanceof Error &&
 								/Cannot update oldest data/i.test(err.message)
@@ -1840,7 +1730,6 @@ export default function BTCChart() {
 						wsUpdateSeq += 1;
 						lastLiveBarTs = newData.time as number;
 
-						// Mutate the plain array in place: no 3000-item copy per tick.
 						const last = btcData[btcData.length - 1];
 						if (last && last.time === newData.time) {
 							btcData[btcData.length - 1] = newData;
@@ -1852,10 +1741,7 @@ export default function BTCChart() {
 						appended = true;
 					}
 
-					// One batched legend/SR color pass per frame instead of per message.
 					if (appended) scheduleLiveUpdate();
-					// Gap fill / stale-close repair must use setData (never update on
-					// an older bar); run it outside the WS message loop.
 					if (tailSyncNeeded) void syncHistoryTail();
 				}
 			} catch (err) {
@@ -1874,7 +1760,6 @@ export default function BTCChart() {
 
 	const updateLegendToLatest = (data: BTCData[]) => {
 		if (data.length === 0) return;
-		// Never stomp the candle the user is inspecting with a live tick.
 		if (legendHoveredTime !== null) return;
 		const lastCandle = data[data.length - 1];
 
@@ -1912,8 +1797,8 @@ export default function BTCChart() {
 			currencySymbol: "$",
 			changeColor:
 				lastCandle.close >= lastCandle.open
-					? "text-emerald-500"
-					: "text-rose-500",
+					? "text-emerald-400"
+					: "text-rose-400",
 			openRaw: lastCandle.open,
 			closeRaw: lastCandle.close,
 			x: 0,
@@ -1931,13 +1816,12 @@ export default function BTCChart() {
 		volumeSeries?.applyOptions({ visible: !!currentInd.volume });
 
 		chart.priceScale("right").applyOptions({
-			scaleMargins: { top: 0.1, bottom: 0.1 },
+			scaleMargins: { top: 0.08, bottom: 0.22 },
 		});
 
 		syncSRChannels(currentData);
 	};
 
-	// --- History loading with short live TTL + bucket validation ---
 	type HistorySnapshot = {
 		iv: Interval;
 		asset: AssetConfig;
@@ -2006,7 +1890,6 @@ export default function BTCChart() {
 						setHistoryLoading(false);
 						return;
 					}
-					// A stale fallback must not be promoted into a fresh client cache.
 					if (!result.stale) writeHistoryCache(cacheKey, data);
 					setHistoryState({
 						iv,
@@ -2043,8 +1926,6 @@ export default function BTCChart() {
 		},
 	);
 
-	// Invalidate stale pagination/pre-render work immediately when the target
-	// market or interval changes, even while the new history is still in flight.
 	createEffect(
 		() => ({ symbol: activeAsset().symbol, iv: interval() }),
 		({ symbol, iv }) => {
@@ -2080,7 +1961,6 @@ export default function BTCChart() {
 		}
 		const asset = activeAsset();
 		const iv = interval();
-		// A manual retry should bypass any stale client snapshot.
 		historyCache.delete(`${iv}:${asset.symbol}`);
 		setHistoryRetry((attempt) => attempt + 1);
 	};
@@ -2099,7 +1979,6 @@ export default function BTCChart() {
 		},
 	);
 
-	// Bridge component mounted outside the async read so the Canvas container never unmounts
 	const HistoryBridge = () => {
 		createEffect(
 			() => {
@@ -2140,7 +2019,6 @@ export default function BTCChart() {
 						lastLoadedInterval !== targetInterval;
 
 					if (isReset) {
-						// Invalidate in-flight pagination/socket work from the old market.
 						dataGeneration += 1;
 						cancelTailSync();
 						loadMoreAbort?.abort();
@@ -2151,12 +2029,9 @@ export default function BTCChart() {
 						liveDirty = false;
 						legendHoveredTime = null;
 						setCurrentPrice(cloned[cloned.length - 1].close);
-						// New market/interval may differ by orders of magnitude in price:
-						// restore auto-scale before swapping the series data so old
-						// manual ranges can never hide the new candles.
 						chart?.priceScale("right").applyOptions({
 							autoScale: true,
-							scaleMargins: { top: 0.1, bottom: 0.1 },
+							scaleMargins: { top: 0.08, bottom: 0.22 },
 						});
 					}
 
@@ -2167,10 +2042,7 @@ export default function BTCChart() {
 						const volumeData = cloned.map((d) => ({
 							time: d.time,
 							value: d.volume || 0,
-							color:
-								d.close >= d.open
-									? "rgba(0, 243, 171, 0.5)"
-									: "rgba(241, 45, 89, 0.5)",
+							color: d.close >= d.open ? VOLUME_UP_COLOR : VOLUME_DOWN_COLOR,
 						}));
 						volumeSeries.setData(volumeData);
 					}
@@ -2203,8 +2075,6 @@ export default function BTCChart() {
 					connectWebSocket(iv, asset);
 					lastSubVols.clear();
 
-					// Cancel any pending indicator/legend frame when this effect re-runs
-					// or unmounts so stale data can never overwrite the new market.
 					return () => {
 						if (indicatorRafId !== null) {
 							cancelAnimationFrame(indicatorRafId);
@@ -2226,8 +2096,8 @@ export default function BTCChart() {
 
 		return (
 			<Show when={historyLoading() && historyState() !== null}>
-				<div class="absolute top-3 right-3 z-30 flex items-center gap-2 rounded-md bg-[#0b0e14]/85 border border-white/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-indigo-400 backdrop-blur-sm">
-					<span class="w-2.5 h-2.5 border border-white/10 border-t-indigo-400 rounded-full animate-spin" />
+				<div class="panel-enter absolute top-3 right-3 z-30 flex items-center gap-2 rounded-md bg-[var(--color-surface-elevated)]/90 border border-[var(--color-border-strong)] px-2.5 py-1 text-[10px] font-mono font-semibold uppercase tracking-wider text-slate-300 backdrop-blur-sm">
+					<span class="w-2.5 h-2.5 border border-white/15 border-t-indigo-400 rounded-full animate-spin" />
 					<span>Updating</span>
 				</div>
 			</Show>
@@ -2247,12 +2117,12 @@ export default function BTCChart() {
 
 		chart = createChart(chartContainer, {
 			layout: {
-				background: { color: "#0b0a1a" },
-				textColor: "#a0a0b8",
+				background: { color: "#0e1017" },
+				textColor: "#8f98ab",
 			},
 			grid: {
-				vertLines: { color: "#1c1b33" },
-				horzLines: { color: "#1c1b33" },
+				vertLines: { color: "rgba(255, 255, 255, 0.035)" },
+				horzLines: { color: "rgba(255, 255, 255, 0.035)" },
 			},
 			width: chartContainer.clientWidth,
 			height: chartContainer.clientHeight,
@@ -2260,34 +2130,37 @@ export default function BTCChart() {
 				mode: 0,
 				vertLine: {
 					width: 1,
-					color: "#882ff2",
+					color: "rgba(99, 102, 241, 0.55)",
 					style: 3,
-					labelBackgroundColor: "#882ff2",
+					labelBackgroundColor: "#4f46e5",
 				},
-				horzLine: { color: "#882ff2", labelBackgroundColor: "#882ff2" },
+				horzLine: {
+					color: "rgba(99, 102, 241, 0.55)",
+					labelBackgroundColor: "#4f46e5",
+				},
 			},
 			timeScale: {
 				timeVisible: true,
 				secondsVisible: false,
-				borderColor: "#25244a",
+				borderColor: "rgba(255, 255, 255, 0.08)",
 				rightOffset: 12,
 				barSpacing: 6,
 				minBarSpacing: 4,
 			},
 			rightPriceScale: {
-				borderColor: "#25244a",
-				scaleMargins: { top: 0.1, bottom: 0.2 },
+				borderColor: "rgba(255, 255, 255, 0.08)",
+				scaleMargins: { top: 0.08, bottom: 0.22 },
 			},
 			handleScale: { axisPressedMouseMove: true },
 			handleScroll: { vertTouchDrag: false },
 		});
 
 		candlestickSeries = chart.addSeries(CandlestickSeries, {
-			upColor: "#00f3ab",
-			downColor: "#f12d59",
+			upColor: "#00d68f",
+			downColor: "#f13d5e",
 			borderVisible: true,
-			wickUpColor: "#00f3ab",
-			wickDownColor: "#f12d59",
+			wickUpColor: "#00d68f",
+			wickDownColor: "#f13d5e",
 			priceFormat: {
 				type: "custom",
 				formatter: (price: number) => formatCryptoPrice(price, "USD"),
@@ -2302,12 +2175,12 @@ export default function BTCChart() {
 			},
 			priceScaleId: "volume",
 			priceLineVisible: false,
-			lastValueVisible: true,
+			lastValueVisible: false,
 		});
 
 		chart.priceScale("volume").applyOptions({
 			scaleMargins: {
-				top: 0.8,
+				top: 0.83,
 				bottom: 0,
 			},
 			visible: false,
@@ -2357,8 +2230,6 @@ export default function BTCChart() {
 			legendHoveredTime = param.time as number;
 
 			if (lastTooltipTime === (param.time as number) && cachedTooltipData) {
-				// Same candle under the pointer: values are identical, and x/y/snapY
-				// are not rendered anywhere, so skip the reactive write entirely.
 				return;
 			}
 
@@ -2401,7 +2272,7 @@ export default function BTCChart() {
 				volume: formattedVolume,
 				currencySymbol: "$",
 				changeColor:
-					candle.close >= candle.open ? "text-emerald-600" : "text-rose-500",
+					candle.close >= candle.open ? "text-emerald-400" : "text-rose-400",
 			};
 
 			setLegendData({
@@ -2412,7 +2283,6 @@ export default function BTCChart() {
 			} as TooltipData);
 		});
 
-		// --- Subscribe to visible range for infinite scroll ---
 		chart.timeScale().subscribeVisibleLogicalRangeChange((logicalRange) => {
 			if (!logicalRange || loadingMoreRef || btcData.length === 0) {
 				return;
@@ -2445,7 +2315,6 @@ export default function BTCChart() {
 
 		const handleResize = () => {
 			const compact = window.innerWidth < 640;
-			// Only write when the breakpoint actually flips.
 			if (compact !== isCompact()) setIsCompact(compact);
 			scheduleChartResize();
 		};
@@ -2461,7 +2330,6 @@ export default function BTCChart() {
 		handleResize();
 		let resizeObserver: ResizeObserver | undefined;
 		if (typeof ResizeObserver !== "undefined" && chartContainer) {
-			// ResizeObserver fires per frame at most; coalesce into one chart resize.
 			resizeObserver = new ResizeObserver(() => scheduleChartResize());
 			resizeObserver.observe(chartContainer);
 		}
@@ -2515,7 +2383,6 @@ export default function BTCChart() {
 		};
 	});
 
-	// Track isLoadingMore for use in external lightweight-charts callbacks
 	createEffect(
 		() => isLoadingMore(),
 		(loading) => {
@@ -2523,7 +2390,6 @@ export default function BTCChart() {
 		},
 	);
 
-	// --- Layout & Indicator Effect (Optimized) ---
 	createEffect(
 		() => indicators(),
 		() => {
@@ -2541,22 +2407,22 @@ export default function BTCChart() {
 			data-favorite-row
 			data-favorite-symbol={asset.symbol}
 			class={[
-				"w-full px-2.5 py-2 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between gap-2 transition-colors border-l-2",
+				"w-full px-2.5 py-2 text-[11px] font-semibold hover:bg-white/[0.04] flex items-center justify-between gap-2 transition-colors border-l-2",
 				activeAsset().symbol === asset.symbol
-					? "border-indigo-500 bg-white/5 text-white"
-					: "border-transparent text-slate-400",
+					? "border-indigo-500 bg-white/[0.05] text-white"
+					: "border-transparent text-slate-300",
 				draggingAsset() === asset.symbol
-					? "opacity-80 bg-[#1b2130] shadow-lg"
+					? "opacity-90 bg-[var(--color-surface-hover)] shadow-lg rounded-md"
 					: "",
 				dragOverAsset() === asset.symbol && draggingAsset() !== asset.symbol
-					? "bg-indigo-500/10 ring-1 ring-inset ring-indigo-500/50"
+					? "bg-indigo-500/10 ring-1 ring-inset ring-indigo-500/40"
 					: "",
 			]}
 			style={favoriteRowStyle(asset.symbol)}
 		>
 			<button
 				type="button"
-				class="touch-none cursor-grab active:cursor-grabbing p-1 -m-1 text-slate-500 hover:text-slate-300 shrink-0"
+				class="touch-none cursor-grab active:cursor-grabbing p-1 -m-1 text-slate-500 hover:text-slate-300 shrink-0 rounded"
 				style="touch-action: none;"
 				aria-label={`Drag ${asset.symbol} to reorder`}
 				title="Drag to reorder"
@@ -2574,7 +2440,7 @@ export default function BTCChart() {
 			</button>
 			<button
 				type="button"
-				class="flex items-center gap-1.5 min-w-0 flex-1 text-left py-0.5"
+				class="flex items-center gap-1.5 min-w-0 flex-1 text-left py-0.5 rounded"
 				onClick={() => selectAsset(asset)}
 			>
 				<span
@@ -2586,14 +2452,14 @@ export default function BTCChart() {
 				>
 					{asset.symbol}
 				</span>
-				<span class="text-slate-500">/USDC</span>
+				<span class="text-[var(--color-text-dim)]">/USDC</span>
 			</button>
 			<div class="flex items-center gap-0.5 shrink-0">
 				<button
 					type="button"
 					aria-label="Pin to top"
 					title="Pin to top"
-					class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer text-slate-400 hover:text-amber-300"
+					class="p-1 hover:bg-white/[0.08] rounded transition-colors cursor-pointer text-slate-400 hover:text-amber-300"
 					onClick={(event) => {
 						event.stopPropagation();
 						pinFavorite(asset.symbol);
@@ -2618,7 +2484,7 @@ export default function BTCChart() {
 					type="button"
 					aria-label="Remove from favorites"
 					title="Remove from favorites"
-					class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
+					class="p-1 hover:bg-white/[0.08] rounded transition-colors cursor-pointer"
 					onClick={(event) => {
 						event.stopPropagation();
 						toggleFavorite(asset.symbol);
@@ -2645,15 +2511,15 @@ export default function BTCChart() {
 				data-spot-row
 				data-spot-symbol={asset.symbol}
 				class={[
-					"w-full px-3 py-2.5 text-[11px] font-bold hover:bg-white/5 flex items-center justify-between gap-2 transition-colors border-l-2",
+					"w-full px-3 py-2 text-[11px] font-semibold hover:bg-white/[0.04] flex items-center justify-between gap-2 transition-colors border-l-2",
 					activeAsset().symbol === asset.symbol
-						? "border-indigo-500 bg-white/5 text-white"
-						: "border-transparent text-slate-400",
+						? "border-indigo-500 bg-white/[0.05] text-white"
+						: "border-transparent text-slate-300",
 				]}
 			>
 				<button
 					type="button"
-					class="flex items-center gap-2 min-w-0 flex-1 text-left"
+					class="flex items-center gap-1.5 min-w-0 flex-1 text-left rounded"
 					onClick={() => selectAsset(asset)}
 				>
 					<span
@@ -2665,10 +2531,10 @@ export default function BTCChart() {
 					>
 						{asset.symbol}
 					</span>
-					<span class="text-slate-500">/USDC</span>
+					<span class="text-[var(--color-text-dim)]">/USDC</span>
 				</button>
-				<div class="flex items-center gap-1">
-					<span class="font-mono text-[9px] opacity-40 shrink-0 uppercase">
+				<div class="flex items-center gap-1.5">
+					<span class="font-mono text-[9px] text-[var(--color-text-dim)] shrink-0 uppercase">
 						{asset.name}
 					</span>
 					<button
@@ -2677,7 +2543,7 @@ export default function BTCChart() {
 							isFavorite() ? "Remove from favorites" : "Add to favorites"
 						}
 						title={isFavorite() ? "Remove from favorites" : "Add to favorites"}
-						class="p-1 hover:bg-white/10 rounded transition-colors cursor-pointer"
+						class="p-1 hover:bg-white/[0.08] rounded transition-colors cursor-pointer"
 						onClick={(event) => {
 							event.stopPropagation();
 							toggleFavorite(asset.symbol);
@@ -2688,7 +2554,7 @@ export default function BTCChart() {
 								"w-3.5 h-3.5",
 								isFavorite()
 									? "text-amber-400"
-									: "text-slate-600 hover:text-slate-400",
+									: "text-slate-600 hover:text-slate-300",
 							]}
 							data-star-state={isFavorite() ? "filled" : "outline"}
 							fill={isFavorite() ? "currentColor" : "none"}
@@ -2709,16 +2575,11 @@ export default function BTCChart() {
 
 	return (
 		<div class="directive-card overflow-hidden">
-			{/* ===== COMPACT LAYOUT (Bitget-style) =====
-			    Both headers are always rendered and picked by the `sm` breakpoint, so
-			    the first paint already matches the viewport. Swapping them from a JS
-			    `innerWidth` signal re-laid-out the whole card after hydration (the
-			    biggest mobile layout shift). */}
-			<div class="relative z-50 bg-[#05051a] sm:hidden">
+			{/* ===== COMPACT LAYOUT ===== */}
+			<div class="relative z-50 bg-[var(--color-surface)] border-b border-[var(--color-border)] sm:hidden">
 				{/* Row 1: Symbol + Price + Connection */}
 				<div class="flex items-center justify-between px-4 pt-3 pb-2">
 					<div class="flex flex-col">
-						{/* Symbol selector */}
 						<div class="relative">
 							<button
 								type="button"
@@ -2726,10 +2587,12 @@ export default function BTCChart() {
 									if (showAssetMenu()) closeAssetMenu();
 									else setShowAssetMenu(true);
 								}}
-								class="flex items-center gap-1.5 text-sm font-black text-white"
+								class="flex items-center gap-1.5 text-sm font-bold text-white rounded-md"
 							>
 								<span class="text-white">{activeAsset().symbol}</span>
-								<span class="text-slate-500 font-bold">/ USDC</span>
+								<span class="text-[var(--color-text-dim)] font-medium">
+									/ USDC
+								</span>
 								<IconChevronDown />
 							</button>
 							<Show when={showAssetMenu() && isCompact()}>
@@ -2742,12 +2605,12 @@ export default function BTCChart() {
 									tabindex={-1}
 									role="button"
 								/>
-								<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
-									<div class="p-2 border-b border-white/5 bg-white/2">
+								<div class="panel-enter absolute left-0 top-full mt-1.5 w-64 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl z-50 overflow-hidden flex flex-col">
+									<div class="p-2 border-b border-[var(--color-border)]">
 										<input
 											type="text"
 											placeholder="Search pair..."
-											class="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-[10px] font-bold text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500/50 transition-colors"
+											class="terminal-control w-full px-2.5 py-1.5 text-[11px] font-medium placeholder:text-slate-500"
 											value={assetSearchQuery()}
 											onInput={(e) =>
 												setAssetSearchQuery(e.currentTarget.value)
@@ -2762,7 +2625,7 @@ export default function BTCChart() {
 												!assetSearchQuery() && favoriteAssetRows().length > 0
 											}
 										>
-											<div class="px-3 py-1.5 text-[9px] font-bold text-amber-400 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
+											<div class="px-3 py-1.5 text-[9px] font-semibold text-amber-400 uppercase tracking-widest border-b border-[var(--color-border)] mb-1 flex items-center gap-1">
 												<svg
 													class="w-3 h-3"
 													fill="currentColor"
@@ -2777,7 +2640,7 @@ export default function BTCChart() {
 												{(asset) => renderFavoriteAssetRow(asset)}
 											</For>
 										</Show>
-										<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1">
+										<div class="px-3 py-1.5 text-[9px] font-semibold text-[var(--color-text-dim)] uppercase tracking-widest border-b border-[var(--color-border)] mb-1">
 											Spot Pairs
 										</div>
 										<For each={visibleAssets()}>
@@ -2787,19 +2650,16 @@ export default function BTCChart() {
 								</div>
 							</Show>
 						</div>
-						{/* Large price: tabular figures keep every digit the same width, so a
-						    tick can never reflow the row. */}
-						<div class="text-[22px] font-mono font-black text-emerald-400 leading-tight mt-0.5 tabular-nums">
+						<div class="text-[22px] font-mono font-bold text-[#00d68f] leading-tight mt-0.5 tabular-nums">
 							{formatCryptoPrice(currentPrice(), "USD")}
 						</div>
 					</div>
-					{/* Connection indicator */}
 					<div class="flex items-center">
 						{wsConnected() ? <IconPulse /> : <IconWifiOff />}
 					</div>
 				</div>
 
-				{/* Row 2: Favorite intervals + dropdown with all intervals */}
+				{/* Row 2: Favorite intervals + dropdown */}
 				<div class="flex items-center gap-1.5 px-4 pb-2 overflow-x-auto no-scrollbar">
 					<For each={sortedFavoriteIntervals()}>
 						{(fav) => {
@@ -2809,10 +2669,10 @@ export default function BTCChart() {
 									type="button"
 									data-favorite-interval={opt.value}
 									class={[
-										"px-3 py-1.5 text-[12px] font-bold rounded-md shrink-0 transition-colors",
+										"px-2.5 py-1.5 text-[12px] font-semibold rounded-md shrink-0 transition-colors",
 										interval() === opt.value
-											? "bg-indigo-600 text-white"
-											: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
+											? "bg-[var(--color-accent)] text-white"
+											: "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200",
 									]}
 									onClick={() => setInterval(opt.value)}
 								>
@@ -2821,13 +2681,10 @@ export default function BTCChart() {
 							) : null;
 						}}
 					</For>
-					{/* Dropdown with all intervals. `ml-auto` pins it to the end of the
-						    row so favourite buttons arriving after hydration grow into
-						    free space instead of pushing it sideways (a layout shift). */}
 					<div class="relative shrink-0 ml-auto" ref={compactIntervalRef}>
 						<button
 							type="button"
-							class="flex items-center gap-1 px-3 py-1.5 text-[12px] font-bold rounded-md bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200 transition-colors"
+							class="flex items-center gap-1 px-2.5 py-1.5 text-[12px] font-semibold rounded-md bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200 transition-colors"
 							onClick={() => setShowIntervalDropdown(!showIntervalDropdown())}
 						>
 							<svg
@@ -2840,7 +2697,7 @@ export default function BTCChart() {
 								<path
 									stroke-linecap="round"
 									stroke-linejoin="round"
-									stroke-width="2"
+									stroke-width="1.8"
 									d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
 								/>
 							</svg>
@@ -2860,12 +2717,12 @@ export default function BTCChart() {
 							</svg>
 						</button>
 						<Show when={showIntervalDropdown() && isCompact()}>
-							<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
+							<div class="panel-enter absolute top-full right-0 mt-1.5 z-50 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl py-1 min-w-35">
 								<For each={intervals}>
 									{(opt) => (
 										<div
 											data-interval-option={opt.value}
-											class="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
+											class="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-slate-300 hover:bg-white/[0.05] transition-colors cursor-pointer"
 											onClick={() => {
 												setInterval(opt.value);
 												setShowIntervalDropdown(false);
@@ -2881,7 +2738,7 @@ export default function BTCChart() {
 										>
 											<button
 												type="button"
-												class="p-0.5"
+												class="p-0.5 rounded"
 												onClick={(e) => {
 													e.stopPropagation();
 													toggleFavoriteInterval(opt.value);
@@ -2901,9 +2758,9 @@ export default function BTCChart() {
 											>
 												<svg
 													class={[
-														"w-3 h-3",
+														"w-3.5 h-3.5",
 														favoriteIntervals().includes(opt.value)
-															? "text-yellow-400"
+															? "text-amber-400"
 															: "text-slate-600",
 													]}
 													fill="currentColor"
@@ -2917,7 +2774,7 @@ export default function BTCChart() {
 													<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
 												</svg>
 											</button>
-											<span>{opt.label}</span>
+											<span class="font-mono">{opt.label}</span>
 										</div>
 									)}
 								</For>
@@ -2926,13 +2783,18 @@ export default function BTCChart() {
 					</div>
 				</div>
 
-				{/* Row 3: SELECT INDICATORS button */}
-				<div class="px-4 pb-2">
+				{/* Row 3: Indicators */}
+				<div class="px-4 pb-2.5">
 					<div class="relative">
 						<button
 							type="button"
 							onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
-							class="flex items-center gap-2 px-3 py-2 bg-white/5 rounded-md text-[11px] font-black text-slate-300 uppercase tracking-wider hover:bg-white/8 transition-colors w-full justify-center"
+							class={[
+								"flex items-center gap-2 px-3 py-2 rounded-md border text-[11px] font-semibold uppercase tracking-wider transition-[background-color,border-color,color] w-full justify-center",
+								indicators().srChannel
+									? "bg-sky-500/[0.1] border-sky-500/30 text-sky-300"
+									: "bg-white/[0.04] border-[var(--color-border)] text-slate-300 hover:bg-white/[0.08]",
+							]}
 						>
 							<svg
 								class="w-3.5 h-3.5"
@@ -2948,7 +2810,11 @@ export default function BTCChart() {
 									d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
 								/>
 							</svg>
-							Select Indicators
+							<span>
+								{indicators().srChannel
+									? "Indicators · SR"
+									: "Select Indicators"}
+							</span>
 							<IconChevronDown />
 						</button>
 						<Show when={showIndicatorMenu() && isCompact()}>
@@ -2962,7 +2828,7 @@ export default function BTCChart() {
 								tabindex={-1}
 								role="button"
 							/>
-							<div class="absolute left-0 right-0 top-full mt-1 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[50vh] overflow-y-auto no-scrollbar rounded-md">
+							<div class="panel-enter absolute left-0 right-0 top-full mt-1.5 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl z-50 py-1 max-h-[50vh] overflow-y-auto no-scrollbar">
 								<For each={indicatorConfig}>
 									{(ind) => (
 										<button
@@ -2974,17 +2840,17 @@ export default function BTCChart() {
 												}))
 											}
 											class={[
-												"w-full text-left px-4 py-2.5 text-[11px] font-black uppercase tracking-widest transition-colors flex items-center gap-3 hover:bg-white/5",
+												"w-full text-left px-4 py-2.5 text-[11px] font-semibold uppercase tracking-widest transition-colors flex items-center gap-3 hover:bg-white/[0.05]",
 												indicators()[ind.key]
 													? ind.textColor
-													: "text-slate-500",
+													: "text-slate-400",
 											]}
 										>
 											<div
 												class={[
 													"w-2.5 h-2.5 rounded-sm shrink-0",
 													ind.color,
-													indicators()[ind.key] ? "opacity-100" : "opacity-20",
+													indicators()[ind.key] ? "opacity-100" : "opacity-25",
 												]}
 											/>
 											<span class="grow">{ind.label}</span>
@@ -2999,7 +2865,7 @@ export default function BTCChart() {
 													<path
 														stroke-linecap="round"
 														stroke-linejoin="round"
-														stroke-width="3"
+														stroke-width="2.5"
 														d="M5 13l4 4L19 7"
 													/>
 												</svg>
@@ -3014,17 +2880,17 @@ export default function BTCChart() {
 			</div>
 
 			{/* ===== WIDE LAYOUT ===== */}
-			<div class="relative z-50 hidden flex-wrap items-center justify-between p-1 bg-[#151921] border-b border-white/5 sm:flex">
-				<div class="flex items-center gap-px">
+			<div class="relative z-50 hidden flex-wrap items-center justify-between px-2 py-1 bg-[var(--color-surface)] border-b border-[var(--color-border)] sm:flex">
+				<div class="flex items-center gap-1">
 					{/* Symbol Info */}
-					<div class="relative flex items-center gap-2 px-3 py-1.5 border-r border-white/5 mr-2">
+					<div class="relative flex items-center gap-2 pr-3 pl-2 py-1 border-r border-[var(--color-border)] mr-2">
 						<button
 							type="button"
 							onClick={() => {
 								if (showAssetMenu()) closeAssetMenu();
 								else setShowAssetMenu(true);
 							}}
-							class="flex items-center gap-1.5 text-xs font-black text-white hover:text-indigo-400"
+							class="flex items-center gap-1 text-xs font-bold text-white hover:text-indigo-300 transition-colors rounded-md px-1 py-0.5"
 						>
 							{activeAsset().symbol}/USDC <IconChevronDown />
 						</button>
@@ -3038,12 +2904,12 @@ export default function BTCChart() {
 								tabindex={-1}
 								role="button"
 							/>
-							<div class="absolute left-0 top-full mt-1 w-64 bg-[#151921] border border-white/10 shadow-2xl z-50 overflow-hidden flex flex-col">
-								<div class="p-2 border-b border-white/5 bg-white/2">
+							<div class="panel-enter absolute left-0 top-full mt-1.5 w-64 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl z-50 overflow-hidden flex flex-col">
+								<div class="p-2 border-b border-[var(--color-border)]">
 									<input
 										type="text"
 										placeholder="Search pair..."
-										class="w-full bg-black/40 border border-white/10 rounded px-2 py-1.5 text-[10px] font-bold text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500/50 transition-colors"
+										class="terminal-control w-full px-2.5 py-1.5 text-[11px] font-medium placeholder:text-slate-500"
 										value={assetSearchQuery()}
 										onInput={(e) => setAssetSearchQuery(e.currentTarget.value)}
 										onClick={(e) => e.stopPropagation()}
@@ -3054,7 +2920,7 @@ export default function BTCChart() {
 									<Show
 										when={!assetSearchQuery() && favoriteAssetRows().length > 0}
 									>
-										<div class="px-3 py-1.5 text-[9px] font-bold text-amber-400 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
+										<div class="px-3 py-1.5 text-[9px] font-semibold text-amber-400 uppercase tracking-widest border-b border-[var(--color-border)] mb-1 flex items-center gap-1">
 											<svg
 												class="w-3 h-3"
 												fill="currentColor"
@@ -3069,7 +2935,7 @@ export default function BTCChart() {
 											{(asset) => renderFavoriteAssetRow(asset)}
 										</For>
 									</Show>
-									<div class="px-3 py-1.5 text-[9px] font-bold text-slate-500 uppercase tracking-widest border-b border-white/5 mb-1 flex items-center gap-1">
+									<div class="px-3 py-1.5 text-[9px] font-semibold text-[var(--color-text-dim)] uppercase tracking-widest border-b border-[var(--color-border)] mb-1 flex items-center gap-1">
 										<svg
 											class="w-3 h-3"
 											fill="none"
@@ -3092,13 +2958,13 @@ export default function BTCChart() {
 								</div>
 							</div>
 						</Show>
-						<div class="text-[14px] font-mono font-bold text-emerald-500 ml-2 min-w-[6.5rem] tabular-nums">
+						<div class="text-[13px] font-mono font-semibold text-[#00d68f] ml-1.5 min-w-[6.5rem] tabular-nums">
 							{formatCryptoPrice(currentPrice(), "USD")}
 						</div>
 					</div>
 
-					{/* Time Intervals - favorites shown directly + dropdown */}
-					<div class="flex items-center gap-1 mr-4">
+					{/* Time Intervals */}
+					<div class="flex items-center gap-1 mr-3">
 						<For each={sortedFavoriteIntervals()}>
 							{(fav) => {
 								const opt = intervals.find((i) => i.value === fav);
@@ -3107,10 +2973,10 @@ export default function BTCChart() {
 										type="button"
 										data-favorite-interval={opt.value}
 										class={[
-											"px-2 py-1 text-[11px] font-bold rounded-md transition-colors",
+											"px-2 py-1 text-[11px] font-mono font-semibold rounded-md transition-colors",
 											interval() === opt.value
-												? "bg-indigo-600 text-white"
-												: "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200",
+												? "bg-[var(--color-accent)] text-white"
+												: "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-100",
 										]}
 										onClick={() => setInterval(opt.value)}
 									>
@@ -3119,15 +2985,15 @@ export default function BTCChart() {
 								) : null;
 							}}
 						</For>
-						{/* Dropdown with all intervals */}
 						<div class="relative" ref={wideIntervalRef}>
 							<button
 								type="button"
-								class="p-1 text-slate-500 hover:text-white"
+								class="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.05] transition-colors"
 								onClick={() => setShowIntervalDropdown(!showIntervalDropdown())}
+								aria-label="Manage favorite intervals"
 							>
 								<svg
-									class="w-4 h-4"
+									class="w-3.5 h-3.5"
 									fill="none"
 									viewBox="0 0 24 24"
 									stroke="currentColor"
@@ -3136,18 +3002,18 @@ export default function BTCChart() {
 									<path
 										stroke-linecap="round"
 										stroke-linejoin="round"
-										stroke-width="2"
+										stroke-width="1.8"
 										d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
 									/>
 								</svg>
 							</button>
 							<Show when={showIntervalDropdown() && !isCompact()}>
-								<div class="absolute top-full left-0 mt-1 z-50 bg-slate-800 border border-slate-700 rounded-md shadow-lg py-1 min-w-35">
+								<div class="panel-enter absolute top-full left-0 mt-1.5 z-50 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl py-1 min-w-35">
 									<For each={intervals}>
 										{(opt) => (
 											<div
 												data-interval-option={opt.value}
-												class="w-full flex items-center gap-2 px-3 py-2 text-[11px] text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
+												class="w-full flex items-center gap-2 px-3 py-1.5 text-[11px] text-slate-300 hover:bg-white/[0.05] transition-colors cursor-pointer"
 												onClick={() => {
 													setInterval(opt.value);
 													setShowIntervalDropdown(false);
@@ -3163,7 +3029,7 @@ export default function BTCChart() {
 											>
 												<button
 													type="button"
-													class="p-0.5"
+													class="p-0.5 rounded"
 													onClick={(e) => {
 														e.stopPropagation();
 														toggleFavoriteInterval(opt.value);
@@ -3185,7 +3051,7 @@ export default function BTCChart() {
 														class={[
 															"w-3 h-3",
 															favoriteIntervals().includes(opt.value)
-																? "text-yellow-400"
+																? "text-amber-400"
 																: "text-slate-600",
 														]}
 														fill="currentColor"
@@ -3199,7 +3065,7 @@ export default function BTCChart() {
 														<path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
 													</svg>
 												</button>
-												<span>{opt.label}</span>
+												<span class="font-mono">{opt.label}</span>
 											</div>
 										)}
 									</For>
@@ -3208,14 +3074,22 @@ export default function BTCChart() {
 						</div>
 					</div>
 
+					{/* Indicators Button (highlighted when SR Channel is active) */}
 					<div class="relative">
 						<button
 							type="button"
 							onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
-							class="p-1.5 text-slate-400 hover:text-white"
+							aria-label="Indicators"
+							title="Indicators"
+							class={[
+								"flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold transition-[background-color,border-color,color] duration-150",
+								indicators().srChannel
+									? "bg-sky-500/[0.12] border-sky-500/35 text-sky-300"
+									: "border-transparent text-slate-400 hover:text-white hover:bg-white/[0.05]",
+							]}
 						>
 							<svg
-								class="w-4 h-4"
+								class="w-3.5 h-3.5"
 								fill="none"
 								viewBox="0 0 24 24"
 								stroke="currentColor"
@@ -3228,6 +3102,9 @@ export default function BTCChart() {
 									d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
 								/>
 							</svg>
+							<Show when={indicators().srChannel}>
+								<span class="text-[10px] font-mono tracking-wider">SR</span>
+							</Show>
 						</button>
 						<Show when={showIndicatorMenu() && !isCompact()}>
 							<div
@@ -3240,7 +3117,7 @@ export default function BTCChart() {
 								tabindex={-1}
 								role="button"
 							/>
-							<div class="absolute left-0 top-full mt-1 w-56 bg-[#1a1e27] border border-white/10 shadow-2xl z-50 py-1 max-h-[70vh] overflow-y-auto no-scrollbar">
+							<div class="panel-enter absolute left-0 top-full mt-1.5 w-52 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl z-50 py-1 max-h-[70vh] overflow-y-auto no-scrollbar">
 								<For each={indicatorConfig}>
 									{(ind) => (
 										<button
@@ -3252,22 +3129,22 @@ export default function BTCChart() {
 												}))
 											}
 											class={[
-												"w-full text-left px-3 py-2 text-[10px] font-black uppercase tracking-widest transition-colors flex items-center gap-3 hover:bg-white/5",
+												"w-full text-left px-3 py-2 text-[10px] font-semibold uppercase tracking-widest transition-colors flex items-center gap-2.5 hover:bg-white/[0.05]",
 												indicators()[ind.key]
 													? ind.textColor
-													: "text-slate-500",
+													: "text-slate-400",
 											]}
 										>
 											<div
 												class={[
-													"w-2 h-2 shrink-0",
+													"w-2 h-2 rounded-xs shrink-0",
 													ind.color,
-													indicators()[ind.key] ? "opacity-100" : "opacity-20",
+													indicators()[ind.key] ? "opacity-100" : "opacity-25",
 												]}
 											/>
 											<span class="grow">{ind.label}</span>
 											<Show when={indicators()[ind.key]}>
-												<div class="w-1 h-1 bg-indigo-500 rounded-full" />
+												<div class="w-1.5 h-1.5 bg-indigo-400 rounded-full" />
 											</Show>
 										</button>
 									)}
@@ -3278,7 +3155,7 @@ export default function BTCChart() {
 				</div>
 
 				<div class="flex items-center gap-2">
-					<div class="flex items-center gap-2 px-2 border-l border-white/5">
+					<div class="flex items-center gap-2 px-2 border-l border-[var(--color-border)]">
 						<div class="flex items-center">
 							{wsConnected() ? <IconPulse /> : <IconWifiOff />}
 						</div>
@@ -3286,15 +3163,13 @@ export default function BTCChart() {
 				</div>
 			</div>
 
-			<div class="chart-viewport relative w-full group cursor-crosshair touch-action-none bg-[#0b0e14]">
-				{/* Chart Canvas container stays mounted across interval/asset switches */}
-				<div ref={chartContainer} class="w-full h-full opacity-90" />
+			<div class="chart-viewport relative w-full group cursor-crosshair touch-action-none bg-[var(--color-surface)]">
+				<div ref={chartContainer} class="w-full h-full" />
 
-				{/* Async history boundary: handles initial load overlay & in-flight indicator */}
 				<Errored
 					fallback={(err, reset) => (
-						<div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0b0e14]/90">
-							<div class="badge-directive text-rose-500 border-rose-500/50 px-4 py-3 bg-rose-500/5">
+						<div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs">
+							<div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
 								Critical Failure: {String(err())}
 							</div>
 							<button
@@ -3303,7 +3178,7 @@ export default function BTCChart() {
 									reset();
 									retryCurrentError();
 								}}
-								class="px-3 py-1.5 text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white rounded-md"
+								class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
 							>
 								Retry
 							</button>
@@ -3311,12 +3186,10 @@ export default function BTCChart() {
 					)}
 				>
 					<Show when={historyLoading() && historyState() === null}>
-						<div class="absolute inset-0 z-20 flex items-center justify-center bg-[#0b0e14]/80 backdrop-blur-sm">
-							<div class="flex flex-col items-center gap-4">
-								<div class="w-10 h-10 border-2 border-white/5 border-t-indigo-500 animate-spin" />
-								<span class="text-[9px] font-bold text-indigo-500 uppercase tracking-[0.4em] animate-pulse">
-									Reconstructing Market State
-								</span>
+						<div class="absolute inset-0 z-20 flex items-center justify-center bg-[var(--color-surface)]/85 backdrop-blur-xs">
+							<div class="flex items-center gap-2.5 text-[11px] font-mono text-slate-400 uppercase tracking-wider">
+								<span class="w-4 h-4 rounded-full border-2 border-white/10 border-t-indigo-400 animate-spin" />
+								<span>Loading market</span>
 							</div>
 						</div>
 					</Show>
@@ -3328,15 +3201,15 @@ export default function BTCChart() {
 						<div
 							role="alert"
 							data-testid="chart-history-error"
-							class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0b0e14]/90"
+							class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs"
 						>
-							<div class="badge-directive text-rose-500 border-rose-500/50 px-4 py-3 bg-rose-500/5">
-								Critical Failure: {message()}
+							<div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
+								{message()}
 							</div>
 							<button
 								type="button"
 								onClick={retryCurrentError}
-								class="px-3 py-1.5 text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white rounded-md"
+								class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
 							>
 								Retry
 							</button>
@@ -3344,15 +3217,15 @@ export default function BTCChart() {
 					)}
 				</Show>
 
-				{/* Bitget-style Legend Overlay */}
-				<div class="absolute top-1 left-2 z-30 pointer-events-none flex flex-col gap-0.5 select-none overflow-hidden max-w-[calc(100%-20px)]">
+				{/* Legend Overlay */}
+				<div class="absolute top-2 left-2.5 z-30 pointer-events-none flex flex-col gap-1 select-none overflow-hidden max-w-[calc(100%-24px)]">
 					<Show when={legendData()}>
 						{(t) => (
 							<>
-								<div class="text-[10px] font-bold leading-relaxed tabular-nums sm:hidden">
+								<div class="text-[10px] font-semibold leading-relaxed tabular-nums sm:hidden">
 									<div class="text-slate-300">
-										{activeAsset().symbol}/USDC perpetual last price ·
-										Hyperliquid · {interval().toUpperCase()}
+										{activeAsset().symbol}/USDC · Hyperliquid ·{" "}
+										{interval().toUpperCase()}
 									</div>
 									{(() => {
 										const data = legendData();
@@ -3366,12 +3239,12 @@ export default function BTCChart() {
 										const liveChangePct =
 											openVal > 0 ? (liveChange / openVal) * 100 : 0;
 										const liveColor =
-											liveChange >= 0 ? "text-emerald-500" : "text-rose-500";
+											liveChange >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]";
 										const closePriceStr = formatCryptoPrice(closePrice, "USD");
 										const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
 										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
 										return (
-											<div class="flex items-center gap-1">
+											<div class="flex items-center gap-1 font-mono">
 												<span class={liveColor}>{closePriceStr}</span>
 												<span class={liveColor}>{liveChangeStr}</span>
 												<span class={liveColor}>({liveChangePctStr})</span>
@@ -3379,7 +3252,8 @@ export default function BTCChart() {
 										);
 									})()}
 								</div>
-								<div class="bg-black/20 p-1.5 py-1 rounded w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-bold whitespace-nowrap tabular-nums sm:flex">
+
+								<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-semibold whitespace-nowrap tabular-nums backdrop-blur-xs sm:flex">
 									<span class="text-slate-200">
 										{activeAsset().symbol}/USDC · {interval().toUpperCase()} ·
 										Hyperliquid
@@ -3396,12 +3270,12 @@ export default function BTCChart() {
 										const liveChangePct =
 											openVal > 0 ? (liveChange / openVal) * 100 : 0;
 										const liveColor =
-											liveChange >= 0 ? "text-emerald-500" : "text-rose-500";
+											liveChange >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]";
 										const closePriceStr = formatCryptoPrice(closePrice, "USD");
 										const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
 										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
 										return (
-											<div class="flex items-center gap-1.5 ml-1 scale-90 origin-left">
+											<div class="flex items-center gap-1.5 ml-1 font-mono text-[10px]">
 												<span class="text-slate-500 font-medium">O</span>
 												<span class={t().changeColor}>{t().open}</span>
 												<span class="text-slate-500 font-medium ml-1">H</span>
@@ -3418,18 +3292,18 @@ export default function BTCChart() {
 								</div>
 
 								<Show when={indicators().srChannel}>
-									<div class="bg-black/20 p-1.5 rounded w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-bold tabular-nums">
-										<span class="text-sky-400">SR Channel</span>
-										<span class="flex items-center gap-1 text-slate-300">
-											<span class="h-2 w-2 rounded-sm border border-rose-400/70 bg-rose-500/30" />
+									<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
+										<span class="text-sky-300">SR Channel</span>
+										<span class="flex items-center gap-1.5 text-slate-300">
+											<span class="h-2.5 w-2.5 rounded-[3px] border border-[#f13d5e]/60 bg-[#f13d5e]/20" />
 											Resistance
 										</span>
-										<span class="flex items-center gap-1 text-slate-300">
-											<span class="h-2 w-2 rounded-sm border border-green-400/70 bg-green-500/30" />
+										<span class="flex items-center gap-1.5 text-slate-300">
+											<span class="h-2.5 w-2.5 rounded-[3px] border border-[#00d68f]/60 bg-[#00d68f]/20" />
 											Support
 										</span>
-										<span class="flex items-center gap-1 text-slate-300">
-											<span class="h-2 w-2 rounded-sm border border-slate-400/70 bg-slate-400/30" />
+										<span class="flex items-center gap-1.5 text-slate-300">
+											<span class="h-2.5 w-2.5 rounded-[3px] border border-slate-400/55 bg-slate-400/18" />
 											Inside
 										</span>
 									</div>
@@ -3445,7 +3319,7 @@ export default function BTCChart() {
 					<div
 						role="alert"
 						data-testid="favorite-save-error"
-						class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-md border border-rose-500/40 bg-[#1a1016]/95 px-3 py-2 text-[11px] font-bold text-rose-200 shadow-2xl"
+						class="toast-enter fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-lg border border-rose-500/40 bg-[#1a1014]/95 px-3.5 py-2 text-[11px] font-mono text-rose-100 shadow-2xl backdrop-blur-md"
 					>
 						{message()}
 					</div>
