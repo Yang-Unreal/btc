@@ -29,7 +29,7 @@ import {
 	pinFavoriteAsset,
 	sortIntervalsAsc,
 } from "../lib/favorites-order";
-import { formatCryptoPrice } from "../lib/format";
+import { formatCompact, formatCryptoPrice } from "../lib/format";
 import {
 	advanceRsiState,
 	computeRsiSeries,
@@ -96,6 +96,15 @@ const clampRsiHeight = (value: unknown): number => {
 	const num = typeof value === "number" ? value : Number(value);
 	if (!Number.isFinite(num)) return 140;
 	return Math.max(90, Math.min(280, Math.round(num)));
+};
+
+const formatLegendVolume = (val: number | undefined): string => {
+	if (val === undefined || val === null || !Number.isFinite(val)) return "—";
+	if (Math.abs(val) >= 1000) return formatCompact(val);
+	return val.toLocaleString("en-US", {
+		minimumFractionDigits: 0,
+		maximumFractionDigits: Math.abs(val) < 1 ? 4 : 2,
+	});
 };
 
 const intervals: { label: string; value: Interval }[] = [
@@ -365,9 +374,6 @@ export default function BTCChart() {
 	let chart: IChartApi | undefined;
 	let candlestickSeries: ISeriesApi<"Candlestick"> | undefined;
 	let volumeSeries: ISeriesApi<"Histogram"> | undefined;
-	// Persistent RSI pane created once in onSettled and toggled via v5.4
-	// `pane.setVisible()` so enabling/disabling never recreates panes or
-	// triggers orphaned empty panes / stale price scales.
 	let rsiPane: IPaneApi<Time> | undefined;
 	let rsiSeries: ISeriesApi<"Line"> | undefined;
 	let rsiClosedState: RsiState | null = null;
@@ -1207,7 +1213,6 @@ export default function BTCChart() {
 		}
 	};
 
-	// --- RSI Sub-Pane Management (lightweight-charts v5.4 pane.setVisible) ---
 	const clearRsiSeriesData = () => {
 		rsiClosedState = null;
 		rsiLatestValue = null;
@@ -2049,15 +2054,6 @@ export default function BTCChart() {
 			return formatCryptoPrice(val, "USD");
 		};
 
-		const volumeVal = lastCandle.volume;
-		const formattedVolume =
-			volumeVal !== undefined
-				? volumeVal.toLocaleString(undefined, {
-						minimumFractionDigits: 0,
-						maximumFractionDigits: volumeVal < 1 ? 4 : 2,
-					})
-				: "—";
-
 		const change = lastCandle.close - lastCandle.open;
 		const changePct = (change / lastCandle.open) * 100;
 
@@ -2069,7 +2065,7 @@ export default function BTCChart() {
 			close: formatValue(lastCandle.close),
 			changeVal: `${change >= 0 ? "+" : ""}${formatValue(change)}`,
 			changePct: `${change >= 0 ? "+" : ""}${changePct.toFixed(2)}%`,
-			volume: formattedVolume,
+			volume: formatLegendVolume(lastCandle.volume),
 			currencySymbol: "$",
 			changeColor:
 				lastCandle.close >= lastCandle.open
@@ -2631,10 +2627,7 @@ export default function BTCChart() {
 			const volumeVal = volumeSeries
 				? (param.seriesData.get(volumeSeries) as HistogramData | undefined)
 				: undefined;
-			const formattedVolume =
-				volumeVal && Number.isFinite(volumeVal.value)
-					? (Math.round(volumeVal.value * 100) / 100).toLocaleString()
-					: "—";
+			const formattedVolume = formatLegendVolume(volumeVal?.value);
 
 			const snapY = candlestickSeries.priceToCoordinate(candle.close);
 
@@ -3696,10 +3689,14 @@ export default function BTCChart() {
 										const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
 										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
 										return (
-											<div class="flex items-center gap-1 font-mono">
+											<div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
 												<span class={liveColor}>{closePriceStr}</span>
 												<span class={liveColor}>{liveChangeStr}</span>
 												<span class={liveColor}>({liveChangePctStr})</span>
+												<Show when={indicators().volume}>
+													<span class="text-slate-500">Vol</span>
+													<span class={liveColor}>{t().volume}</span>
+												</Show>
 											</div>
 										);
 									})()}
@@ -3738,6 +3735,12 @@ export default function BTCChart() {
 												<span class={liveColor}>{closePriceStr}</span>
 												<span class={[liveColor, "ml-1"]}>{liveChangeStr}</span>
 												<span class={liveColor}>({liveChangePctStr})</span>
+												<Show when={indicators().volume}>
+													<span class="text-slate-500 font-medium ml-1.5">
+														Vol
+													</span>
+													<span class={liveColor}>{t().volume}</span>
+												</Show>
 											</div>
 										);
 									})()}
