@@ -107,6 +107,9 @@ const formatLegendVolume = (val: number | undefined): string => {
 	});
 };
 
+const formatSignedPrice = (delta: number): string =>
+	`${delta >= 0 ? "+" : "-"}${formatCryptoPrice(Math.abs(delta), "USD")}`;
+
 const intervals: { label: string; value: Interval }[] = [
 	{ label: "1m", value: "1m" },
 	{ label: "3m", value: "3m" },
@@ -2063,7 +2066,7 @@ export default function BTCChart() {
 			high: formatValue(lastCandle.high),
 			low: formatValue(lastCandle.low),
 			close: formatValue(lastCandle.close),
-			changeVal: `${change >= 0 ? "+" : ""}${formatValue(change)}`,
+			changeVal: formatSignedPrice(change),
 			changePct: `${change >= 0 ? "+" : ""}${changePct.toFixed(2)}%`,
 			volume: formatLegendVolume(lastCandle.volume),
 			currencySymbol: "$",
@@ -2260,6 +2263,8 @@ export default function BTCChart() {
 		},
 	);
 
+	const isUpdating = () => historyLoading() && historyState() !== null;
+
 	const HistoryBridge = () => {
 		createEffect(
 			() => {
@@ -2392,14 +2397,7 @@ export default function BTCChart() {
 			},
 		);
 
-		return (
-			<Show when={historyLoading() && historyState() !== null}>
-				<div class="panel-enter absolute top-3 right-3 z-30 flex items-center gap-2 rounded-md bg-[var(--color-surface-elevated)]/90 border border-[var(--color-border-strong)] px-2.5 py-1 text-[10px] font-mono font-semibold uppercase tracking-wider text-slate-300 backdrop-blur-sm">
-					<span class="w-2.5 h-2.5 border border-white/15 border-t-indigo-400 rounded-full animate-spin" />
-					<span>Updating</span>
-				</div>
-			</Show>
-		);
+		return null;
 	};
 
 	onSettled(() => {
@@ -2630,6 +2628,7 @@ export default function BTCChart() {
 			const formattedVolume = formatLegendVolume(volumeVal?.value);
 
 			const snapY = candlestickSeries.priceToCoordinate(candle.close);
+			const change = candle.close - candle.open;
 
 			lastTooltipTime = param.time as number;
 			cachedTooltipData = {
@@ -2640,12 +2639,11 @@ export default function BTCChart() {
 				close: formatTooltipPrice(candle.close),
 				openRaw: candle.open,
 				closeRaw: candle.close,
-				changeVal: `${candle.close - candle.open >= 0 ? "+" : ""}${formatTooltipPrice(candle.close - candle.open)}`,
-				changePct: `${((candle.close - candle.open) / candle.open) * 100 >= 0 ? "+" : ""}${(((candle.close - candle.open) / candle.open) * 100).toFixed(2)}%`,
+				changeVal: formatSignedPrice(change),
+				changePct: `${change >= 0 ? "+" : ""}${((change / candle.open) * 100).toFixed(2)}%`,
 				volume: formattedVolume,
 				currencySymbol: "$",
-				changeColor:
-					candle.close >= candle.open ? "text-emerald-400" : "text-rose-400",
+				changeColor: change >= 0 ? "text-emerald-400" : "text-rose-400",
 			};
 
 			setLegendData({
@@ -2974,7 +2972,7 @@ export default function BTCChart() {
 		<div class="directive-card overflow-hidden">
 			{/* ===== COMPACT LAYOUT ===== */}
 			<div class="relative z-50 bg-[var(--color-surface)] border-b border-[var(--color-border)] sm:hidden">
-				{/* Row 1: Symbol + Price + Countdown + Connection */}
+				{/* Row 1: Symbol + Price + Status + Countdown + Connection */}
 				<div class="flex items-center justify-between px-4 pt-3 pb-2">
 					<div class="flex flex-col">
 						<div class="relative">
@@ -3052,6 +3050,15 @@ export default function BTCChart() {
 						</div>
 					</div>
 					<div class="flex items-center gap-2">
+						<Show when={isUpdating()}>
+							<span
+								role="status"
+								aria-label="Updating chart data"
+								class="inline-flex h-5 w-5 items-center justify-center"
+							>
+								<span class="w-3 h-3 rounded-full border-2 border-white/15 border-t-indigo-400 animate-spin" />
+							</span>
+						</Show>
 						<Show when={countdownText()}>
 							<span
 								data-testid="candle-countdown"
@@ -3577,6 +3584,16 @@ export default function BTCChart() {
 				</div>
 
 				<div class="flex items-center gap-2">
+					<Show when={isUpdating()}>
+						<span
+							role="status"
+							aria-live="polite"
+							class="panel-enter inline-flex items-center gap-1.5 rounded-md border border-indigo-500/25 bg-indigo-500/[0.08] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-indigo-200"
+						>
+							<span class="w-2.5 h-2.5 rounded-full border border-white/15 border-t-indigo-400 animate-spin" />
+							<span>Updating</span>
+						</span>
+					</Show>
 					<Show when={countdownText()}>
 						<span
 							data-testid="candle-countdown"
@@ -3686,7 +3703,7 @@ export default function BTCChart() {
 										const liveColor =
 											liveChange >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]";
 										const closePriceStr = formatCryptoPrice(closePrice, "USD");
-										const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
+										const liveChangeStr = formatSignedPrice(liveChange);
 										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
 										return (
 											<div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
@@ -3721,7 +3738,7 @@ export default function BTCChart() {
 										const liveColor =
 											liveChange >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]";
 										const closePriceStr = formatCryptoPrice(closePrice, "USD");
-										const liveChangeStr = `${liveChange >= 0 ? "+" : ""}${formatCryptoPrice(liveChange, "USD")}`;
+										const liveChangeStr = formatSignedPrice(liveChange);
 										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
 										return (
 											<div class="flex items-center gap-1.5 ml-1 font-mono text-[10px]">
