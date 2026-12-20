@@ -117,6 +117,134 @@ export const SUPPORTED_ASSETS: AssetConfig[] = [
 		krakenId: "SKHYNIX",
 		hlSymbol: "xyz:SKHX",
 	},
+
+	// --- Native Hyperliquid perps added from mainnet liquidity screen ---
+	// Screen: dayNtlVlm >= $1M and OI >= $500k (active, not delisted).
+	{ symbol: "INIT", name: "Initia", krakenId: "INIT" },
+	{ symbol: "VVV", name: "Venice Token", krakenId: "VVV" },
+	{ symbol: "PUMP", name: "Pump.fun", krakenId: "PUMP" },
+	{ symbol: "MON", name: "Monad", krakenId: "MON" },
+	{ symbol: "LIT", name: "Lighter", krakenId: "LIT" },
+	{ symbol: "PONS", name: "Pons", krakenId: "PONS" },
+	{ symbol: "PURR", name: "Purr", krakenId: "PURR" },
+	{ symbol: "USELESS", name: "Useless Coin", krakenId: "USELESS" },
+	{ symbol: "XPL", name: "Plasma", krakenId: "XPL" },
+	{ symbol: "EIGEN", name: "EigenLayer", krakenId: "EIGEN" },
+	{ symbol: "WLFI", name: "World Liberty Financial", krakenId: "WLFI" },
+	{ symbol: "TRUMP", name: "OFFICIAL TRUMP", krakenId: "TRUMP" },
+	{ symbol: "FARTCOIN", name: "Fartcoin", krakenId: "FARTCOIN" },
+	{ symbol: "ALGO", name: "Algorand", krakenId: "ALGO" },
+	{ symbol: "XTEN", name: "XTEN", krakenId: "XTEN" },
+	{ symbol: "INJ", name: "Injective", krakenId: "INJ" },
+	{ symbol: "ASTER", name: "Aster", krakenId: "ASTER" },
+	{ symbol: "CASHCAT", name: "CashCat", krakenId: "CASHCAT" },
+	{ symbol: "PAXG", name: "PAX Gold", krakenId: "PAXG" },
+
+	// --- HIP-3 xyz: indices, commodities & FX ---
+	// Screen: (dayNtlVlm >= $500k and OI >= $5M) or (OI >= $10M and dayNtlVlm >= $250k).
+	{ symbol: "XAG", name: "Silver", krakenId: "XAG", hlSymbol: "xyz:SILVER" },
+	{
+		symbol: "BRENT",
+		name: "Brent Crude Oil",
+		krakenId: "BRENT",
+		hlSymbol: "xyz:BRENTOIL",
+	},
+	{
+		symbol: "NATGAS",
+		name: "Natural Gas",
+		krakenId: "NATGAS",
+		hlSymbol: "xyz:NATGAS",
+	},
+	{ symbol: "JPY", name: "Japanese Yen", krakenId: "JPY", hlSymbol: "xyz:JPY" },
+	{ symbol: "EUR", name: "Euro", krakenId: "EUR", hlSymbol: "xyz:EUR" },
+
+	// --- HIP-3 xyz: equities, ETFs & pre-IPO ---
+	{ symbol: "SPCX", name: "SpaceX", krakenId: "SPCX", hlSymbol: "xyz:SPCX" },
+	{
+		symbol: "SOXL",
+		name: "Direxion Semiconductor Bull 3X",
+		krakenId: "SOXL",
+		hlSymbol: "xyz:SOXL",
+	},
+	{ symbol: "AAPL", name: "Apple", krakenId: "AAPL", hlSymbol: "xyz:AAPL" },
+	{
+		symbol: "SKHY",
+		name: "SK Hynix ADR",
+		krakenId: "SKHY",
+		hlSymbol: "xyz:SKHY",
+	},
+	{ symbol: "CRCL", name: "Circle", krakenId: "CRCL", hlSymbol: "xyz:CRCL" },
+	{
+		symbol: "NBIS",
+		name: "Nebius Group",
+		krakenId: "NBIS",
+		hlSymbol: "xyz:NBIS",
+	},
+	{
+		symbol: "SMSN",
+		name: "Samsung Electronics",
+		krakenId: "SMSN",
+		hlSymbol: "xyz:SMSN",
+	},
+	{ symbol: "INTC", name: "Intel", krakenId: "INTC", hlSymbol: "xyz:INTC" },
+	{ symbol: "MSTR", name: "Strategy", krakenId: "MSTR", hlSymbol: "xyz:MSTR" },
+	{
+		symbol: "META",
+		name: "Meta Platforms",
+		krakenId: "META",
+		hlSymbol: "xyz:META",
+	},
+	{
+		symbol: "CBRS",
+		name: "Cerebras Systems",
+		krakenId: "CBRS",
+		hlSymbol: "xyz:CBRS",
+	},
+	{
+		symbol: "UNITREE",
+		name: "Unitree Robotics",
+		krakenId: "UNITREE",
+		hlSymbol: "xyz:UNITREE",
+	},
+	{ symbol: "AMZN", name: "Amazon", krakenId: "AMZN", hlSymbol: "xyz:AMZN" },
+	{ symbol: "MSFT", name: "Microsoft", krakenId: "MSFT", hlSymbol: "xyz:MSFT" },
+	{
+		symbol: "EWY",
+		name: "iShares MSCI South Korea ETF",
+		krakenId: "EWY",
+		hlSymbol: "xyz:EWY",
+	},
+	{
+		symbol: "PURRDAT",
+		name: "Purr Dat",
+		krakenId: "PURRDAT",
+		hlSymbol: "xyz:PURRDAT",
+	},
+	{ symbol: "TSM", name: "TSMC", krakenId: "TSM", hlSymbol: "xyz:TSM" },
+	{ symbol: "IREN", name: "IREN", krakenId: "IREN", hlSymbol: "xyz:IREN" },
+	{ symbol: "PLTR", name: "Palantir", krakenId: "PLTR", hlSymbol: "xyz:PLTR" },
+	{ symbol: "KORU", name: "KORU", krakenId: "KORU", hlSymbol: "xyz:KORU" },
+	{ symbol: "COIN", name: "Coinbase", krakenId: "COIN", hlSymbol: "xyz:COIN" },
+	{ symbol: "ORCL", name: "Oracle", krakenId: "ORCL", hlSymbol: "xyz:ORCL" },
+	{ symbol: "HOOD", name: "Robinhood", krakenId: "HOOD", hlSymbol: "xyz:HOOD" },
+	{ symbol: "BB", name: "BlackBerry", krakenId: "BB", hlSymbol: "xyz:BB" },
+	{ symbol: "AVGO", name: "Broadcom", krakenId: "AVGO", hlSymbol: "xyz:AVGO" },
+	{
+		symbol: "ZHIPU",
+		name: "Zhipu AI",
+		krakenId: "ZHIPU",
+		hlSymbol: "xyz:ZHIPU",
+	},
+	{ symbol: "CRWV", name: "CoreWeave", krakenId: "CRWV", hlSymbol: "xyz:CRWV" },
+
+	// --- HIP-3 io: unique liquid assets (no duplicate on xyz) ---
+	{
+		symbol: "ANTH",
+		name: "Anthropic (IO)",
+		krakenId: "ANTH",
+		hlSymbol: "io:ANTH",
+	},
+	{ symbol: "OAI", name: "OpenAI (IO)", krakenId: "OAI", hlSymbol: "io:OAI" },
 ];
 
 // Map asset symbol to AssetConfig
