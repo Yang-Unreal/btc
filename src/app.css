@@ -95,7 +95,7 @@ body {
 	box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.48);
 }
 
-/* Unified Card Surface */
+/* Unified Card Surface (no default overflow: hidden so dropdowns can escape) */
 .directive-card {
 	background: var(--color-surface);
 	border: 1px solid var(--color-border);
@@ -103,7 +103,6 @@ body {
 	transition:
 		border-color var(--duration-fast) var(--ease-out),
 		background-color var(--duration-fast) var(--ease-out);
-	overflow: hidden;
 }
 
 .directive-card:hover {
