@@ -84,6 +84,22 @@ export function findVisibleExtremes(
 	return { high, low };
 }
 
+export type LabelVerticalEdge = "above" | "below" | null;
+
+/**
+ * Price coordinates can leave the pane when the price scale is dragged or
+ * stretched vertically. Keep the extreme visible and flag which side it went.
+ */
+export function resolveLabelVerticalEdge(
+	y: number,
+	paneHeight: number,
+): LabelVerticalEdge {
+	if (!Number.isFinite(y) || !Number.isFinite(paneHeight)) return null;
+	if (y < 0) return "above";
+	if (y > paneHeight) return "below";
+	return null;
+}
+
 const FONT =
 	'600 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
 const LABEL_BG = "rgba(14, 16, 23, 0.94)";
@@ -104,6 +120,13 @@ interface LabelSpec {
 	border: string;
 }
 
+interface ExtremeAnchor {
+	x: number;
+	y: number;
+	verticalEdge: LabelVerticalEdge;
+	markerVisible: boolean;
+}
+
 interface LabelLayout {
 	anchorX: number;
 	anchorY: number;
@@ -112,11 +135,13 @@ interface LabelLayout {
 	top: number;
 	width: number;
 	height: number;
+	prefix: string;
 	prefixWidth: number;
 	spaceWidth: number;
 	lineStartX: number;
 	lineEndX: number;
 	lineY: number;
+	markerVisible: boolean;
 }
 
 const HIGH_STYLE: LabelSpec = {
@@ -169,19 +194,27 @@ const layoutLabel = (
 	context: CanvasRenderingContext2D,
 	spec: LabelSpec,
 	valueText: string,
-	anchorX: number,
-	anchorY: number,
+	anchor: ExtremeAnchor,
 	paneWidth: number,
 	paneHeight: number,
 	preferSide: 1 | -1,
 ): LabelLayout => {
 	context.font = FONT;
-	const prefixWidth = context.measureText(spec.prefix).width;
+	const arrow =
+		anchor.verticalEdge === "above"
+			? "↑ "
+			: anchor.verticalEdge === "below"
+				? "↓ "
+				: "";
+	const prefix = `${arrow}${spec.prefix}`;
+	const prefixWidth = context.measureText(prefix).width;
 	const spaceWidth = context.measureText(" ").width;
 	const valueWidth = context.measureText(valueText).width;
 	const width = Math.ceil(prefixWidth + spaceWidth + valueWidth + PAD_X * 2);
 	const height = LABEL_HEIGHT;
 	const trail = DOT_RADIUS + LINE_OFFSET + LINE_LENGTH + LABEL_GAP + width;
+	const anchorX = anchor.x;
+	const anchorY = anchor.y;
 
 	const fits = (side: 1 | -1) =>
 		side === 1 ? anchorX + trail <= paneWidth - EDGE : anchorX - trail >= EDGE;
@@ -206,9 +239,15 @@ const layoutLabel = (
 		x = EDGE;
 	}
 
-	let top = anchorY - height / 2;
 	const maxTop = Math.max(EDGE, paneHeight - EDGE - height);
-	top = Math.max(EDGE, Math.min(maxTop, top));
+	let top: number;
+	if (anchor.verticalEdge === "above") {
+		top = EDGE;
+	} else if (anchor.verticalEdge === "below") {
+		top = maxTop;
+	} else {
+		top = Math.max(EDGE, Math.min(maxTop, anchorY - height / 2));
+	}
 
 	const lineStartX = anchorX + side * (DOT_RADIUS + LINE_OFFSET);
 	const lineEndX = side === 1 ? x - LABEL_GAP : x + width + LABEL_GAP;
@@ -221,11 +260,13 @@ const layoutLabel = (
 		top,
 		width,
 		height,
+		prefix,
 		prefixWidth,
 		spaceWidth,
 		lineStartX,
 		lineEndX,
 		lineY: top + height / 2,
+		markerVisible: anchor.markerVisible,
 	};
 };
 
@@ -234,6 +275,27 @@ const rectsOverlap = (a: LabelLayout, b: LabelLayout): boolean =>
 	a.x + a.width + 2 > b.x &&
 	a.top < b.top + b.height + 2 &&
 	a.top + a.height + 2 > b.top;
+
+const createAnchor = (
+	rawX: number,
+	y: number,
+	paneWidth: number,
+	paneHeight: number,
+): ExtremeAnchor => {
+	const horizontallyVisible = rawX >= 0 && rawX <= paneWidth;
+	const x = horizontallyVisible
+		? rawX
+		: rawX < 0
+			? EDGE
+			: Math.max(EDGE, paneWidth - EDGE);
+	const verticalEdge = resolveLabelVerticalEdge(y, paneHeight);
+	return {
+		x,
+		y,
+		verticalEdge,
+		markerVisible: horizontallyVisible && verticalEdge === null,
+	};
+};
 
 /**
  * Canvas primitive that marks the visible-range high and low on its attached
@@ -318,18 +380,15 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 				!Number.isFinite(highX) ||
 				!Number.isFinite(highY) ||
 				!Number.isFinite(lowX) ||
-				!Number.isFinite(lowY) ||
-				highX < 0 ||
-				highX > paneWidth ||
-				highY < 0 ||
-				highY > paneHeight ||
-				lowX < 0 ||
-				lowX > paneWidth ||
-				lowY < 0 ||
-				lowY > paneHeight
+				!Number.isFinite(lowY)
 			) {
 				return;
 			}
+
+			// Vertical price-scale drags can push an extreme beyond the pane.
+			// Keep its label clamped inside the canvas instead of dropping it.
+			const highAnchor = createAnchor(highX, highY, paneWidth, paneHeight);
+			const lowAnchor = createAnchor(lowX, lowY, paneWidth, paneHeight);
 
 			// A flat range shares one marker; drawing both would stack identical labels.
 			if (extremes.high.value === extremes.low.value) {
@@ -338,8 +397,7 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 					context,
 					FLAT_STYLE,
 					valueText,
-					highX,
-					highY,
+					highAnchor,
 					paneWidth,
 					paneHeight,
 					1,
@@ -354,8 +412,7 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 				context,
 				HIGH_STYLE,
 				highValueText,
-				highX,
-				highY,
+				highAnchor,
 				paneWidth,
 				paneHeight,
 				1,
@@ -364,8 +421,7 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 				context,
 				LOW_STYLE,
 				lowValueText,
-				lowX,
-				lowY,
+				lowAnchor,
 				paneWidth,
 				paneHeight,
 				1,
@@ -376,8 +432,7 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 					context,
 					HIGH_STYLE,
 					highValueText,
-					highX,
-					highY,
+					highAnchor,
 					paneWidth,
 					paneHeight,
 					-1,
@@ -389,8 +444,7 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 						context,
 						LOW_STYLE,
 						lowValueText,
-						lowX,
-						lowY,
+						lowAnchor,
 						paneWidth,
 						paneHeight,
 						-1,
@@ -425,37 +479,39 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 	): void {
 		context.save();
 
-		// Short 1px horizontal leader from the wick extreme toward the label.
-		context.strokeStyle = spec.accent;
-		context.globalAlpha = 0.72;
-		context.lineWidth = 1;
-		context.beginPath();
-		context.moveTo(
-			Math.round(layout.lineStartX) + 0.5,
-			Math.round(layout.lineY) + 0.5,
-		);
-		context.lineTo(
-			Math.round(layout.lineEndX) + 0.5,
-			Math.round(layout.lineY) + 0.5,
-		);
-		context.stroke();
+		if (layout.markerVisible) {
+			// Short 1px horizontal leader from the wick extreme toward the label.
+			context.strokeStyle = spec.accent;
+			context.globalAlpha = 0.72;
+			context.lineWidth = 1;
+			context.beginPath();
+			context.moveTo(
+				Math.round(layout.lineStartX) + 0.5,
+				Math.round(layout.lineY) + 0.5,
+			);
+			context.lineTo(
+				Math.round(layout.lineEndX) + 0.5,
+				Math.round(layout.lineY) + 0.5,
+			);
+			context.stroke();
 
-		// Small vertex dot with a dark halo keeps the marker readable over wicks and bands.
-		context.globalAlpha = 1;
-		context.beginPath();
-		context.arc(
-			layout.anchorX,
-			layout.anchorY,
-			DOT_RADIUS + 1.25,
-			0,
-			Math.PI * 2,
-		);
-		context.fillStyle = LABEL_BG;
-		context.fill();
-		context.beginPath();
-		context.arc(layout.anchorX, layout.anchorY, DOT_RADIUS, 0, Math.PI * 2);
-		context.fillStyle = spec.accent;
-		context.fill();
+			// Small vertex dot with a dark halo keeps the marker readable over wicks and bands.
+			context.globalAlpha = 1;
+			context.beginPath();
+			context.arc(
+				layout.anchorX,
+				layout.anchorY,
+				DOT_RADIUS + 1.25,
+				0,
+				Math.PI * 2,
+			);
+			context.fillStyle = LABEL_BG;
+			context.fill();
+			context.beginPath();
+			context.arc(layout.anchorX, layout.anchorY, DOT_RADIUS, 0, Math.PI * 2);
+			context.fillStyle = spec.accent;
+			context.fill();
+		}
 
 		// Compact dark tag with a hairline semantic border.
 		roundedRectPath(
@@ -477,7 +533,7 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 		context.textBaseline = "middle";
 		const textY = layout.top + layout.height / 2 + 0.5;
 		context.fillStyle = spec.prefixColor;
-		context.fillText(spec.prefix, layout.x + PAD_X, textY);
+		context.fillText(layout.prefix, layout.x + PAD_X, textY);
 		context.fillStyle = spec.valueColor;
 		context.fillText(
 			valueText,

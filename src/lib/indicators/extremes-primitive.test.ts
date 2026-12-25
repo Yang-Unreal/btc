@@ -1,6 +1,10 @@
 import type { Time } from "lightweight-charts";
 import { describe, expect, it } from "vitest";
-import { type ExtremeCandle, findVisibleExtremes } from "./extremes-primitive";
+import {
+	type ExtremeCandle,
+	findVisibleExtremes,
+	resolveLabelVerticalEdge,
+} from "./extremes-primitive";
 
 const makeCandle = (
 	timeSec: number,
@@ -108,5 +112,23 @@ describe("findVisibleExtremes", () => {
 			high: { index: 2, time: 3, value: 140 },
 			low: { index: 2, time: 3, value: 70 },
 		});
+	});
+});
+
+describe("resolveLabelVerticalEdge", () => {
+	it("keeps in-pane coordinates and flags offscreen extremes", () => {
+		expect(resolveLabelVerticalEdge(0, 400)).toBeNull();
+		expect(resolveLabelVerticalEdge(200, 400)).toBeNull();
+		expect(resolveLabelVerticalEdge(400, 400)).toBeNull();
+		expect(resolveLabelVerticalEdge(-0.01, 400)).toBe("above");
+		expect(resolveLabelVerticalEdge(-250, 400)).toBe("above");
+		expect(resolveLabelVerticalEdge(400.01, 400)).toBe("below");
+		expect(resolveLabelVerticalEdge(900, 400)).toBe("below");
+	});
+
+	it("ignores non-finite coordinates and pane sizes", () => {
+		expect(resolveLabelVerticalEdge(Number.NaN, 400)).toBeNull();
+		expect(resolveLabelVerticalEdge(Number.POSITIVE_INFINITY, 400)).toBeNull();
+		expect(resolveLabelVerticalEdge(100, Number.NaN)).toBeNull();
 	});
 });
