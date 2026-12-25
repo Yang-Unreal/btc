@@ -30,6 +30,7 @@ import {
 	sortIntervalsAsc,
 } from "../lib/favorites-order";
 import { formatCompact, formatCryptoPrice } from "../lib/format";
+import { ExtremesPrimitive } from "../lib/indicators/extremes-primitive";
 import {
 	advanceRsiState,
 	computeRsiSeries,
@@ -387,6 +388,7 @@ export default function BTCChart() {
 	let lastSavedRsiHeight: number | null = null;
 
 	let srChannelPrimitive: SRChannelPrimitive | undefined;
+	let extremesPrimitive: ExtremesPrimitive | undefined;
 	let srChannels: SRChannel[] = [];
 	let srStructureKey = "";
 	let srAttached = false;
@@ -1556,6 +1558,7 @@ export default function BTCChart() {
 
 			if (candlestickSeries) {
 				candlestickSeries.setData(mergedData);
+				extremesPrimitive?.refresh();
 			}
 			if (volumeSeries) {
 				const volumeData = mergedData.map((d) => ({
@@ -2128,6 +2131,7 @@ export default function BTCChart() {
 			historyAbort?.abort();
 			historyAbort = undefined;
 			setHistoryLoading(true);
+			extremesPrimitive?.setSuspended(true);
 			resetLegendSignals();
 
 			const hlSym = asset.hlSymbol || asset.symbol;
@@ -2279,6 +2283,7 @@ export default function BTCChart() {
 
 					if (history.status === "error") {
 						errorScope = "history";
+						extremesPrimitive?.setSuspended(true);
 						setError(history.message);
 						resetLegendSignals();
 						disconnectWebSocket();
@@ -2289,6 +2294,7 @@ export default function BTCChart() {
 					const cloned = cloneCandles(history.data);
 					if (cloned.length === 0) {
 						errorScope = "history";
+						extremesPrimitive?.setSuspended(true);
 						setError(
 							`No market data was returned for ${asset.symbol}. Please retry.`,
 						);
@@ -2326,7 +2332,9 @@ export default function BTCChart() {
 
 					clearSRChannelForHistory();
 
+					extremesPrimitive?.setSuspended(true);
 					candlestickSeries.setData(cloned);
+					extremesPrimitive?.setSuspended(false);
 					if (volumeSeries) {
 						const volumeData = cloned.map((d) => ({
 							time: d.time,
@@ -2472,6 +2480,23 @@ export default function BTCChart() {
 			},
 			0,
 		);
+
+		extremesPrimitive = new ExtremesPrimitive(() =>
+			untrack(() => {
+				const snapshot = historyState();
+				const asset = activeAsset();
+				return (
+					!historyLoading() &&
+					snapshot !== null &&
+					snapshot.result.status === "ready" &&
+					snapshot.iv === interval() &&
+					snapshot.asset.symbol === asset.symbol &&
+					(snapshot.asset.hlSymbol || snapshot.asset.symbol) ===
+						(asset.hlSymbol || asset.symbol)
+				);
+			}),
+		);
+		candlestickSeries.attachPrimitive(extremesPrimitive);
 
 		volumeSeries = chart.addSeries(
 			HistogramSeries,
@@ -2753,6 +2778,7 @@ export default function BTCChart() {
 			if (favoriteToastTimer !== undefined)
 				window.clearTimeout(favoriteToastTimer);
 			srChannelPrimitive?.clear();
+			extremesPrimitive?.setSuspended(true);
 			srAttached = false;
 			srChannels = [];
 			srStructureKey = "";
@@ -2774,6 +2800,7 @@ export default function BTCChart() {
 				rsiSeries = undefined;
 				rsiPane = undefined;
 				srChannelPrimitive = undefined;
+				extremesPrimitive = undefined;
 			}
 		};
 	});
