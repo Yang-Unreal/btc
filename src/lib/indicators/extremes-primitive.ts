@@ -385,12 +385,9 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 				return;
 			}
 
-			// Vertical price-scale drags can push an extreme beyond the pane.
-			// Keep its label clamped inside the canvas instead of dropping it.
 			const highAnchor = createAnchor(highX, highY, paneWidth, paneHeight);
 			const lowAnchor = createAnchor(lowX, lowY, paneWidth, paneHeight);
 
-			// A flat range shares one marker; drawing both would stack identical labels.
 			if (extremes.high.value === extremes.low.value) {
 				const valueText = formatCryptoPrice(extremes.high.value, "USD");
 				const flat = layoutLabel(
@@ -457,11 +454,11 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 						const aboveTop = low.top - low.height - 3;
 						if (belowTop <= maxTop) {
 							low.top = Math.max(EDGE, belowTop);
+							low.lineY = low.top + low.height / 2;
 						} else if (aboveTop >= EDGE) {
-							high.top = aboveTop;
+							high.top = Math.min(maxTop, aboveTop);
 							high.lineY = high.top + high.height / 2;
 						}
-						low.lineY = low.top + low.height / 2;
 					}
 				}
 			}
@@ -480,22 +477,27 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 		context.save();
 
 		if (layout.markerVisible) {
-			// Short 1px horizontal leader from the wick extreme toward the label.
-			context.strokeStyle = spec.accent;
-			context.globalAlpha = 0.72;
-			context.lineWidth = 1;
-			context.beginPath();
-			context.moveTo(
-				Math.round(layout.lineStartX) + 0.5,
-				Math.round(layout.lineY) + 0.5,
-			);
-			context.lineTo(
-				Math.round(layout.lineEndX) + 0.5,
-				Math.round(layout.lineY) + 0.5,
-			);
-			context.stroke();
+			const hasValidLeaderSpan =
+				(layout.side === 1 && layout.lineEndX > layout.lineStartX) ||
+				(layout.side === -1 && layout.lineEndX < layout.lineStartX);
+			const alignedVertically = Math.abs(layout.lineY - layout.anchorY) <= 2;
 
-			// Small vertex dot with a dark halo keeps the marker readable over wicks and bands.
+			if (hasValidLeaderSpan && alignedVertically) {
+				context.strokeStyle = spec.accent;
+				context.globalAlpha = 0.72;
+				context.lineWidth = 1;
+				context.beginPath();
+				context.moveTo(
+					Math.round(layout.lineStartX) + 0.5,
+					Math.round(layout.lineY) + 0.5,
+				);
+				context.lineTo(
+					Math.round(layout.lineEndX) + 0.5,
+					Math.round(layout.lineY) + 0.5,
+				);
+				context.stroke();
+			}
+
 			context.globalAlpha = 1;
 			context.beginPath();
 			context.arc(
@@ -513,7 +515,6 @@ export class ExtremesPrimitive implements ISeriesPrimitive<Time> {
 			context.fill();
 		}
 
-		// Compact dark tag with a hairline semantic border.
 		roundedRectPath(
 			context,
 			layout.x,

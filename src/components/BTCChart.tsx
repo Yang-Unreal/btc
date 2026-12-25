@@ -111,6 +111,22 @@ const formatLegendVolume = (val: number | undefined): string => {
 const formatSignedPrice = (delta: number): string =>
 	`${delta >= 0 ? "+" : "-"}${formatCryptoPrice(Math.abs(delta), "USD")}`;
 
+const getLegendSummary = (data: TooltipData | null) => {
+	const hasClose = data?.closeRaw !== undefined && data?.closeRaw !== 0;
+	const closePrice = hasClose
+		? (data?.closeRaw ?? 0)
+		: (data?.closeRaw ?? data?.openRaw ?? 0);
+	const openVal = data?.openRaw ?? 0;
+	const change = closePrice - openVal;
+	const changePct = openVal > 0 ? (change / openVal) * 100 : 0;
+	return {
+		closePriceStr: formatCryptoPrice(closePrice, "USD"),
+		changeStr: formatSignedPrice(change),
+		changePctStr: `${changePct >= 0 ? "+" : ""}${changePct.toFixed(2)}%`,
+		color: change >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]",
+	};
+};
+
 const intervals: { label: string; value: Interval }[] = [
 	{ label: "1m", value: "1m" },
 	{ label: "3m", value: "3m" },
@@ -135,8 +151,8 @@ const sanitizeIntervals = (value: unknown): Interval[] =>
 		Array.isArray(value) ? value.filter(isInterval) : ([] as Interval[]),
 	);
 
-const SUPPORTED_ASSET_SYMBOLS = new Set(
-	SUPPORTED_ASSETS.map((asset) => asset.symbol),
+const SUPPORTED_ASSET_MAP = new Map<string, AssetConfig>(
+	SUPPORTED_ASSETS.map((asset) => [asset.symbol, asset]),
 );
 
 const sanitizeFavoriteAssets = (value: unknown): string[] => {
@@ -147,7 +163,7 @@ const sanitizeFavoriteAssets = (value: unknown): string[] => {
 		if (
 			typeof item !== "string" ||
 			seen.has(item) ||
-			!SUPPORTED_ASSET_SYMBOLS.has(item)
+			!SUPPORTED_ASSET_MAP.has(item)
 		) {
 			continue;
 		}
@@ -386,6 +402,7 @@ export default function BTCChart() {
 	let rsiStructureKey = "";
 	let rsiHeightSaveTimer: number | undefined;
 	let lastSavedRsiHeight: number | null = null;
+	let chartPointerDown = false;
 
 	let srChannelPrimitive: SRChannelPrimitive | undefined;
 	let extremesPrimitive: ExtremesPrimitive | undefined;
@@ -446,15 +463,18 @@ export default function BTCChart() {
 			const saved = localStorage.getItem("btc_active_asset");
 			if (saved) {
 				const parsed = JSON.parse(saved);
-				const found = SUPPORTED_ASSETS.find((a) => a.symbol === parsed.symbol);
+				const found =
+					typeof parsed?.symbol === "string"
+						? SUPPORTED_ASSET_MAP.get(parsed.symbol)
+						: undefined;
 				if (found) return found;
 			}
 		} catch {
 			// ignore
 		}
-		const snapshotAsset = SUPPORTED_ASSETS.find(
-			(a) => a.symbol === bootSettings?.activeAsset,
-		);
+		const snapshotAsset = bootSettings?.activeAsset
+			? SUPPORTED_ASSET_MAP.get(bootSettings.activeAsset)
+			: undefined;
 		return snapshotAsset ?? SUPPORTED_ASSETS[0];
 	})();
 
@@ -578,7 +598,7 @@ export default function BTCChart() {
 		const query = assetQuery();
 		const rows: AssetConfig[] = [];
 		for (const symbol of getFavoriteAssets()) {
-			const asset = SUPPORTED_ASSETS.find((a) => a.symbol === symbol);
+			const asset = SUPPORTED_ASSET_MAP.get(symbol);
 			if (!asset) continue;
 			if (
 				query &&
@@ -825,9 +845,7 @@ export default function BTCChart() {
 					}
 				}
 				if (settingsData.activeAsset) {
-					const asset = SUPPORTED_ASSETS.find(
-						(a) => a.symbol === settingsData.activeAsset,
-					);
+					const asset = SUPPORTED_ASSET_MAP.get(settingsData.activeAsset);
 					if (asset) setActiveAsset(asset);
 				}
 				if (isInterval(settingsData.interval)) {
@@ -1683,6 +1701,7 @@ export default function BTCChart() {
 			const timeScale = chart?.timeScale();
 			const visibleRange = timeScale?.getVisibleLogicalRange();
 			candlestickSeries.setData(merged);
+			extremesPrimitive?.refresh();
 			if (volumeSeries) {
 				volumeSeries.setData(
 					merged.map((d) => ({
@@ -2061,7 +2080,8 @@ export default function BTCChart() {
 		};
 
 		const change = lastCandle.close - lastCandle.open;
-		const changePct = (change / lastCandle.open) * 100;
+		const changePct =
+			lastCandle.open > 0 ? (change / lastCandle.open) * 100 : 0;
 
 		setLegendData({
 			time: dateStr,
@@ -2393,6 +2413,7 @@ export default function BTCChart() {
 				},
 				error: (err) => {
 					suppressLoadMore = false;
+					extremesPrimitive?.setSuspended(true);
 					console.error("Error loading history:", err);
 					errorScope = "history";
 					resetLegendSignals();
@@ -2654,6 +2675,7 @@ export default function BTCChart() {
 
 			const snapY = candlestickSeries.priceToCoordinate(candle.close);
 			const change = candle.close - candle.open;
+			const changePct = candle.open > 0 ? (change / candle.open) * 100 : 0;
 
 			lastTooltipTime = param.time as number;
 			cachedTooltipData = {
@@ -2665,7 +2687,7 @@ export default function BTCChart() {
 				openRaw: candle.open,
 				closeRaw: candle.close,
 				changeVal: formatSignedPrice(change),
-				changePct: `${change >= 0 ? "+" : ""}${((change / candle.open) * 100).toFixed(2)}%`,
+				changePct: `${change >= 0 ? "+" : ""}${changePct.toFixed(2)}%`,
 				volume: formattedVolume,
 				currencySymbol: "$",
 				changeColor: change >= 0 ? "text-emerald-400" : "text-rose-400",
@@ -2696,7 +2718,13 @@ export default function BTCChart() {
 			}
 		});
 
+		const handlePanePointerDown = () => {
+			chartPointerDown = true;
+		};
+
 		const handlePanePointerUp = () => {
+			if (!chartPointerDown) return;
+			chartPointerDown = false;
 			if (!rsiPane || !rsiPane.visible()) return;
 			const height = rsiPane.getHeight();
 			if (height > 0 && Math.abs(height - rsiTargetHeight) >= 4) {
@@ -2742,7 +2770,9 @@ export default function BTCChart() {
 			resizeObserver = new ResizeObserver(() => scheduleChartResize());
 			resizeObserver.observe(chartContainer);
 		}
-		chartContainer.addEventListener("pointerup", handlePanePointerUp);
+		chartContainer.addEventListener("pointerdown", handlePanePointerDown);
+		window.addEventListener("pointerup", handlePanePointerUp);
+		window.addEventListener("pointercancel", handlePanePointerUp);
 		window.addEventListener("resize", handleResize);
 		document.addEventListener("visibilitychange", handleVisibilityChange);
 
@@ -2762,7 +2792,9 @@ export default function BTCChart() {
 				ws = undefined;
 				closeSocketQuietly(socket);
 			}
-			chartContainer?.removeEventListener("pointerup", handlePanePointerUp);
+			chartContainer?.removeEventListener("pointerdown", handlePanePointerDown);
+			window.removeEventListener("pointerup", handlePanePointerUp);
+			window.removeEventListener("pointercancel", handlePanePointerUp);
 			window.removeEventListener("resize", handleResize);
 			window.removeEventListener("error", handler);
 			document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -3709,120 +3741,95 @@ export default function BTCChart() {
 				{/* Legend Overlay */}
 				<div class="absolute top-2 left-2.5 z-30 pointer-events-none flex flex-col gap-1 select-none overflow-hidden max-w-[calc(100%-24px)]">
 					<Show when={legendData()}>
-						{(t) => (
-							<>
-								<div class="text-[10px] font-semibold leading-relaxed tabular-nums sm:hidden">
-									<div class="text-slate-300">
-										{activeAsset().symbol}/USDC · Hyperliquid ·{" "}
-										{interval().toUpperCase()}
+						{(t) => {
+							const summary = () => getLegendSummary(t());
+							return (
+								<>
+									<div class="text-[10px] font-semibold leading-relaxed tabular-nums sm:hidden">
+										<div class="text-slate-300">
+											{activeAsset().symbol}/USDC · Hyperliquid ·{" "}
+											{interval().toUpperCase()}
+										</div>
+										<div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
+											<span class={summary().color}>
+												{summary().closePriceStr}
+											</span>
+											<span class={summary().color}>{summary().changeStr}</span>
+											<span class={summary().color}>
+												({summary().changePctStr})
+											</span>
+											<Show when={indicators().volume}>
+												<span class="text-slate-500">Vol</span>
+												<span class={summary().color}>{t().volume}</span>
+											</Show>
+										</div>
 									</div>
-									{(() => {
-										const data = legendData();
-										const hasHoverData =
-											data?.closeRaw !== undefined && data?.closeRaw !== 0;
-										const closePrice = hasHoverData
-											? (data?.closeRaw ?? 0)
-											: (data?.closeRaw ?? data?.openRaw ?? 0);
-										const openVal = data?.openRaw ?? 0;
-										const liveChange = closePrice - openVal;
-										const liveChangePct =
-											openVal > 0 ? (liveChange / openVal) * 100 : 0;
-										const liveColor =
-											liveChange >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]";
-										const closePriceStr = formatCryptoPrice(closePrice, "USD");
-										const liveChangeStr = formatSignedPrice(liveChange);
-										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
-										return (
-											<div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
-												<span class={liveColor}>{closePriceStr}</span>
-												<span class={liveColor}>{liveChangeStr}</span>
-												<span class={liveColor}>({liveChangePctStr})</span>
-												<Show when={indicators().volume}>
-													<span class="text-slate-500">Vol</span>
-													<span class={liveColor}>{t().volume}</span>
-												</Show>
-											</div>
-										);
-									})()}
-								</div>
 
-								<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-semibold whitespace-nowrap tabular-nums backdrop-blur-xs sm:flex">
-									<span class="text-slate-200">
-										{activeAsset().symbol}/USDC · {interval().toUpperCase()} ·
-										Hyperliquid
-									</span>
-									{(() => {
-										const data = legendData();
-										const hasHoverData =
-											data?.closeRaw !== undefined && data?.closeRaw !== 0;
-										const closePrice = hasHoverData
-											? (data?.closeRaw ?? 0)
-											: (data?.closeRaw ?? data?.openRaw ?? 0);
-										const openVal = data?.openRaw ?? 0;
-										const liveChange = closePrice - openVal;
-										const liveChangePct =
-											openVal > 0 ? (liveChange / openVal) * 100 : 0;
-										const liveColor =
-											liveChange >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]";
-										const closePriceStr = formatCryptoPrice(closePrice, "USD");
-										const liveChangeStr = formatSignedPrice(liveChange);
-										const liveChangePctStr = `${liveChangePct >= 0 ? "+" : ""}${liveChangePct.toFixed(2)}%`;
-										return (
-											<div class="flex items-center gap-1.5 ml-1 font-mono text-[10px]">
-												<span class="text-slate-500 font-medium">O</span>
-												<span class={t().changeColor}>{t().open}</span>
-												<span class="text-slate-500 font-medium ml-1">H</span>
-												<span class={t().changeColor}>{t().high}</span>
-												<span class="text-slate-500 font-medium ml-1">L</span>
-												<span class={t().changeColor}>{t().low}</span>
-												<span class="text-slate-500 font-medium ml-1">C</span>
-												<span class={liveColor}>{closePriceStr}</span>
-												<span class={[liveColor, "ml-1"]}>{liveChangeStr}</span>
-												<span class={liveColor}>({liveChangePctStr})</span>
-												<Show when={indicators().volume}>
-													<span class="text-slate-500 font-medium ml-1.5">
-														Vol
-													</span>
-													<span class={liveColor}>{t().volume}</span>
-												</Show>
-											</div>
-										);
-									})()}
-								</div>
-
-								<Show when={indicators().srChannel}>
-									<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
-										<span class="text-sky-300">SR Channel</span>
-										<span class="flex items-center gap-1.5 text-slate-300">
-											<span class="h-2.5 w-2.5 rounded-[3px] border border-[#f13d5e]/60 bg-[#f13d5e]/20" />
-											Resistance
+									<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-semibold whitespace-nowrap tabular-nums backdrop-blur-xs sm:flex">
+										<span class="text-slate-200">
+											{activeAsset().symbol}/USDC · {interval().toUpperCase()} ·
+											Hyperliquid
 										</span>
-										<span class="flex items-center gap-1.5 text-slate-300">
-											<span class="h-2.5 w-2.5 rounded-[3px] border border-[#00d68f]/60 bg-[#00d68f]/20" />
-											Support
-										</span>
-										<span class="flex items-center gap-1.5 text-slate-300">
-											<span class="h-2.5 w-2.5 rounded-[3px] border border-slate-400/55 bg-slate-400/18" />
-											Inside
-										</span>
+										<div class="flex items-center gap-1.5 ml-1 font-mono text-[10px]">
+											<span class="text-slate-500 font-medium">O</span>
+											<span class={t().changeColor}>{t().open}</span>
+											<span class="text-slate-500 font-medium ml-1">H</span>
+											<span class={t().changeColor}>{t().high}</span>
+											<span class="text-slate-500 font-medium ml-1">L</span>
+											<span class={t().changeColor}>{t().low}</span>
+											<span class="text-slate-500 font-medium ml-1">C</span>
+											<span class={summary().color}>
+												{summary().closePriceStr}
+											</span>
+											<span class={[summary().color, "ml-1"]}>
+												{summary().changeStr}
+											</span>
+											<span class={summary().color}>
+												({summary().changePctStr})
+											</span>
+											<Show when={indicators().volume}>
+												<span class="text-slate-500 font-medium ml-1.5">
+													Vol
+												</span>
+												<span class={summary().color}>{t().volume}</span>
+											</Show>
+										</div>
 									</div>
-								</Show>
 
-								<Show when={indicators().rsi && rsiLegendValue() !== null}>
-									<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex items-center gap-2 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
-										<span class="text-violet-300">
-											RSI({DEFAULT_RSI_PERIOD})
-										</span>
-										<span
-											data-testid="rsi-legend-value"
-											class="font-mono text-slate-100"
-										>
-											{(rsiLegendValue() ?? 0).toFixed(2)}
-										</span>
-									</div>
-								</Show>
-							</>
-						)}
+									<Show when={indicators().srChannel}>
+										<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
+											<span class="text-sky-300">SR Channel</span>
+											<span class="flex items-center gap-1.5 text-slate-300">
+												<span class="h-2.5 w-2.5 rounded-[3px] border border-[#f13d5e]/60 bg-[#f13d5e]/20" />
+												Resistance
+											</span>
+											<span class="flex items-center gap-1.5 text-slate-300">
+												<span class="h-2.5 w-2.5 rounded-[3px] border border-[#00d68f]/60 bg-[#00d68f]/20" />
+												Support
+											</span>
+											<span class="flex items-center gap-1.5 text-slate-300">
+												<span class="h-2.5 w-2.5 rounded-[3px] border border-slate-400/55 bg-slate-400/18" />
+												Inside
+											</span>
+										</div>
+									</Show>
+
+									<Show when={indicators().rsi && rsiLegendValue() !== null}>
+										<div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex items-center gap-2 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
+											<span class="text-violet-300">
+												RSI({DEFAULT_RSI_PERIOD})
+											</span>
+											<span
+												data-testid="rsi-legend-value"
+												class="font-mono text-slate-100"
+											>
+												{(rsiLegendValue() ?? 0).toFixed(2)}
+											</span>
+										</div>
+									</Show>
+								</>
+							);
+						}}
 					</Show>
 				</div>
 			</div>
