@@ -25,11 +25,21 @@ import {
 } from "solid-js";
 import { HL_INTERVAL_MAP, SUPPORTED_ASSETS } from "../lib/constants";
 import {
+  coordToTime,
+  DEFAULT_DRAWING_STYLE,
+  hitTestDrawings,
+  logicalToTime,
+  snapPriceToCandle,
+  timeToCoord,
+  timeToLogical,
+} from "../lib/drawings/geometry";
+import {
   moveFavoriteAsset,
   pinFavoriteAsset,
   sortIntervalsAsc,
 } from "../lib/favorites-order";
 import { formatCompact, formatCryptoPrice } from "../lib/format";
+import { DrawingsPrimitive } from "../lib/indicators/drawings-primitive";
 import { ExtremesPrimitive } from "../lib/indicators/extremes-primitive";
 import {
   advanceRsiState,
@@ -51,7 +61,16 @@ import {
   primeSettings,
   readSettingsSnapshot,
 } from "../lib/settings-client";
-import type { AssetConfig, Interval } from "../lib/types";
+import type {
+  AssetConfig,
+  ChartDrawing,
+  DrawingPoint,
+  DrawingTool,
+  DrawingType,
+  Interval,
+  RulerMeasurement,
+} from "../lib/types";
+import { DrawingStyleBar, DrawingToolbar } from "./DrawingToolbar";
 
 type BTCData = CandlestickData<UTCTimestamp> & {
   volume?: number;
@@ -184,6 +203,9 @@ const DEFAULT_BAR_SPACING = 6;
 const DEFAULT_RIGHT_OFFSET = 12;
 const MIN_BAR_SPACING = 0.5;
 
+const UNDO_STACK_MAX = 30;
+const drawingsCache = new Map<string, ChartDrawing[]>();
+
 const closeSocketQuietly = (socket: WebSocket | undefined) => {
   if (!socket) return;
   if (socket.readyState === WebSocket.CONNECTING) {
@@ -223,6 +245,13 @@ type HistoryFetchResult = {
 
 const cloneCandles = (data: readonly BTCData[]): BTCData[] =>
   data.map((candle) => ({ ...candle }));
+
+const cloneDrawings = (list: readonly ChartDrawing[]): ChartDrawing[] =>
+  list.map((d) => ({
+    ...d,
+    points: d.points.map((p) => ({ ...p })),
+    style: { ...d.style },
+  }));
 
 const sameCandle = (a: BTCData, b: BTCData) =>
   a.open === b.open &&
@@ -411,6 +440,7 @@ export default function BTCChart() {
 
   let srChannelPrimitive: SRChannelPrimitive | undefined;
   let extremesPrimitive: ExtremesPrimitive | undefined;
+  let drawingsPrimitive: DrawingsPrimitive | undefined;
   let srChannels: SRChannel[] = [];
   let srStructureKey = "";
   let srAttached = false;
@@ -446,6 +476,39 @@ export default function BTCChart() {
   let liveFlushMode: "raf" | "timeout" | null = null;
   let liveDirty = false;
 
+  // Drawing interaction state
+  const [activeTool, setActiveTool] = createSignal<DrawingTool>("select");
+  const [magnetEnabled, setMagnetEnabled] = createSignal(true);
+  const [drawingsVisible, setDrawingsVisible] = createSignal(true);
+  const [drawings, setDrawings] = createSignal<ChartDrawing[]>([]);
+  const [selectedDrawingId, setSelectedDrawingId] = createSignal<string | null>(
+    null,
+  );
+  const [undoCount, setUndoCount] = createSignal(0);
+  const [drawingToast, setDrawingToast] = createSignal<string | null>(null);
+  let drawingToastTimer: number | undefined;
+  let drawingsFetchAbort: AbortController | undefined;
+  let drawingsFetchSeq = 0;
+  let draftDrawing: ChartDrawing | null = null;
+  let rulerState: RulerMeasurement | null = null;
+  let hoveredDrawingId: string | null = null;
+  let undoStack: ChartDrawing[][] = [];
+  let dragState:
+    | {
+        drawingId: string;
+        pointerId: number;
+        kind: "handle" | "body";
+        handleIndex: number;
+        startX: number;
+        startY: number;
+        startLogical: number | null;
+        startPrice: number;
+        origPoints: DrawingPoint[];
+        preSnapshot: ChartDrawing[];
+        moved: boolean;
+      }
+    | undefined;
+
   const [isLoadingMore, setIsLoadingMore] = createSignal(false);
   const [wsConnected, setWsConnected] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -458,6 +521,15 @@ export default function BTCChart() {
   });
 
   const lastSubVols = new Map<number, number>();
+
+  const showDrawingToast = (message: string) => {
+    setDrawingToast(message);
+    if (drawingToastTimer !== undefined) window.clearTimeout(drawingToastTimer);
+    drawingToastTimer = window.setTimeout(() => {
+      drawingToastTimer = undefined;
+      setDrawingToast(null);
+    }, 4_000);
+  };
 
   const syncResetButtonOffsets = () => {
     if (!chart) return;
@@ -1094,6 +1166,329 @@ export default function BTCChart() {
     "1M": 0,
   };
 
+  const getIntervalSeconds = (iv: Interval): number =>
+    INTERVAL_SECONDS[iv] > 0 ? INTERVAL_SECONDS[iv] : 30 * 86_400;
+
+  // ---- Drawing helpers & persistence ----
+  const pushUndoSnapshot = (snapshot: readonly ChartDrawing[]) => {
+    undoStack.push(cloneDrawings(snapshot));
+    if (undoStack.length > UNDO_STACK_MAX) undoStack.shift();
+    setUndoCount(undoStack.length);
+  };
+
+  const applyDrawingsLocal = (symbol: string, next: ChartDrawing[]) => {
+    const cloned = cloneDrawings(next);
+    drawingsCache.set(symbol, cloned);
+    setDrawings(cloned);
+    drawingsPrimitive?.setDrawings(cloned);
+  };
+
+  const syncDrawingsContext = () => {
+    if (!drawingsPrimitive) return;
+    drawingsPrimitive.setContext(
+      btcData,
+      getIntervalSeconds(untrack(() => interval())),
+    );
+    drawingsPrimitive.refresh();
+  };
+
+  const projectDrawingPoint = (point: DrawingPoint) => {
+    if (!chart || !candlestickSeries) return null;
+    const x = timeToCoord(
+      point.time,
+      btcData,
+      chart.timeScale(),
+      getIntervalSeconds(untrack(() => interval())),
+    );
+    const y = candlestickSeries.priceToCoordinate(point.price);
+    if (
+      x === null ||
+      y === null ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y)
+    ) {
+      return null;
+    }
+    return { x, y: Number(y) };
+  };
+
+  const selectedDrawing = createMemo(() => {
+    const id = selectedDrawingId();
+    if (!id) return null;
+    return drawings().find((d) => d.id === id) ?? null;
+  });
+
+  const persistCreateDrawing = async (
+    drawing: ChartDrawing,
+    rollback: ChartDrawing[],
+  ) => {
+    try {
+      const res = await fetch("/api/drawings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(drawing),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      console.error("Failed to save drawing:", err);
+      if (untrack(() => activeAsset().symbol) === drawing.symbol) {
+        applyDrawingsLocal(drawing.symbol, rollback);
+        setSelectedDrawingId(null);
+      }
+      showDrawingToast("Could not save drawing. Please retry.");
+    }
+  };
+
+  const persistUpdateDrawing = async (
+    drawing: ChartDrawing,
+    patch: Partial<Pick<ChartDrawing, "points" | "style" | "locked">>,
+    rollback: ChartDrawing[],
+  ) => {
+    try {
+      const res = await fetch("/api/drawings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: drawing.id, ...patch }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      console.error("Failed to update drawing:", err);
+      if (untrack(() => activeAsset().symbol) === drawing.symbol) {
+        applyDrawingsLocal(drawing.symbol, rollback);
+      }
+      showDrawingToast("Could not update drawing. Reverted.");
+    }
+  };
+
+  const persistDeleteDrawing = async (
+    symbol: string,
+    id: string,
+    rollback: ChartDrawing[],
+  ) => {
+    try {
+      const res = await fetch(`/api/drawings?id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      console.error("Failed to delete drawing:", err);
+      if (untrack(() => activeAsset().symbol) === symbol) {
+        applyDrawingsLocal(symbol, rollback);
+      }
+      showDrawingToast("Could not delete drawing. Restored.");
+    }
+  };
+
+  const persistReplaceDrawings = async (
+    symbol: string,
+    next: ChartDrawing[],
+    rollback: ChartDrawing[],
+  ) => {
+    try {
+      const res = await fetch("/api/drawings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ replaceSymbol: symbol, drawings: next }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      console.error("Failed to restore drawings:", err);
+      if (untrack(() => activeAsset().symbol) === symbol) {
+        applyDrawingsLocal(symbol, rollback);
+      }
+      showDrawingToast("Could not sync drawings with server.");
+    }
+  };
+
+  const createAndSaveDrawing = (type: DrawingType, points: DrawingPoint[]) => {
+    const symbol = untrack(() => activeAsset().symbol);
+    const prev = untrack(() => drawings());
+    pushUndoSnapshot(prev);
+    const created: ChartDrawing = {
+      id: crypto.randomUUID(),
+      symbol,
+      type,
+      points: points.map((p) => ({ ...p })),
+      style: { ...DEFAULT_DRAWING_STYLE },
+      locked: false,
+    };
+    applyDrawingsLocal(symbol, [...prev, created]);
+    setSelectedDrawingId(created.id);
+    setActiveTool("select");
+    void persistCreateDrawing(created, prev);
+  };
+
+  const deleteSelectedDrawing = () => {
+    const id = untrack(() => selectedDrawingId());
+    if (!id) return;
+    const prev = untrack(() => drawings());
+    const target = prev.find((d) => d.id === id);
+    if (!target) return;
+    if (target.locked) {
+      showDrawingToast("Drawing is locked. Unlock before deleting.");
+      return;
+    }
+    const symbol = untrack(() => activeAsset().symbol);
+    pushUndoSnapshot(prev);
+    applyDrawingsLocal(
+      symbol,
+      prev.filter((d) => d.id !== id),
+    );
+    setSelectedDrawingId(null);
+    void persistDeleteDrawing(symbol, id, prev);
+  };
+
+  const updateSelectedStyle = (patch: Partial<ChartDrawing["style"]>) => {
+    const id = untrack(() => selectedDrawingId());
+    if (!id) return;
+    const prev = untrack(() => drawings());
+    const idx = prev.findIndex((d) => d.id === id);
+    if (idx < 0) return;
+    const symbol = untrack(() => activeAsset().symbol);
+    const updated: ChartDrawing = {
+      ...prev[idx],
+      style: { ...prev[idx].style, ...patch },
+    };
+    pushUndoSnapshot(prev);
+    const next = [...prev];
+    next[idx] = updated;
+    applyDrawingsLocal(symbol, next);
+    void persistUpdateDrawing(updated, { style: updated.style }, prev);
+  };
+
+  const toggleSelectedLock = () => {
+    const id = untrack(() => selectedDrawingId());
+    if (!id) return;
+    const prev = untrack(() => drawings());
+    const idx = prev.findIndex((d) => d.id === id);
+    if (idx < 0) return;
+    const symbol = untrack(() => activeAsset().symbol);
+    const updated: ChartDrawing = {
+      ...prev[idx],
+      locked: !prev[idx].locked,
+    };
+    pushUndoSnapshot(prev);
+    const next = [...prev];
+    next[idx] = updated;
+    applyDrawingsLocal(symbol, next);
+    void persistUpdateDrawing(updated, { locked: updated.locked }, prev);
+  };
+
+  const clearAllDrawingsForSymbol = () => {
+    const prev = untrack(() => drawings());
+    if (prev.length === 0) return;
+    const symbol = untrack(() => activeAsset().symbol);
+    pushUndoSnapshot(prev);
+    applyDrawingsLocal(symbol, []);
+    setSelectedDrawingId(null);
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/drawings?symbol=${encodeURIComponent(symbol)}&all=1`,
+          { method: "DELETE" },
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        console.error("Failed to clear drawings:", err);
+        if (untrack(() => activeAsset().symbol) === symbol) {
+          applyDrawingsLocal(symbol, prev);
+        }
+        showDrawingToast("Could not clear drawings. Restored.");
+      }
+    })();
+  };
+
+  const undoLastDrawingAction = () => {
+    const prevSnapshot = undoStack.pop();
+    setUndoCount(undoStack.length);
+    if (!prevSnapshot) return;
+    const symbol = untrack(() => activeAsset().symbol);
+    const current = untrack(() => drawings());
+    applyDrawingsLocal(symbol, prevSnapshot);
+    const sel = untrack(() => selectedDrawingId());
+    if (sel && !prevSnapshot.some((d) => d.id === sel)) {
+      setSelectedDrawingId(null);
+    }
+    void persistReplaceDrawings(symbol, prevSnapshot, current);
+  };
+
+  const handleSelectTool = (tool: DrawingTool) => {
+    draftDrawing = null;
+    drawingsPrimitive?.setDraft(null);
+    if (tool !== "ruler") {
+      rulerState = null;
+      drawingsPrimitive?.setRuler(null);
+    }
+    if (tool !== "select") {
+      setSelectedDrawingId(null);
+    }
+    setActiveTool(tool);
+  };
+
+  createEffect(
+    () => ({ symbol: activeAsset().symbol, ready: chartReady() }),
+    ({ symbol, ready }) => {
+      if (!ready) return;
+      drawingsFetchAbort?.abort();
+      const controller = new AbortController();
+      drawingsFetchAbort = controller;
+      const seq = ++drawingsFetchSeq;
+
+      undoStack = [];
+      setUndoCount(0);
+      draftDrawing = null;
+      rulerState = null;
+      hoveredDrawingId = null;
+      setSelectedDrawingId(null);
+      drawingsPrimitive?.setDraft(null);
+      drawingsPrimitive?.setRuler(null);
+
+      const cached = drawingsCache.get(symbol);
+      if (cached) {
+        setDrawings(cloneDrawings(cached));
+        drawingsPrimitive?.setDrawings(cloneDrawings(cached));
+      } else {
+        setDrawings([]);
+        drawingsPrimitive?.setDrawings([]);
+      }
+
+      void fetch(`/api/drawings?symbol=${encodeURIComponent(symbol)}`, {
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const payload = (await res.json()) as { drawings?: ChartDrawing[] };
+          if (controller.signal.aborted || seq !== drawingsFetchSeq) return;
+          const list = Array.isArray(payload.drawings) ? payload.drawings : [];
+          applyDrawingsLocal(symbol, list);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || isAbortError(err)) return;
+          console.error("Failed to fetch drawings:", err);
+        });
+
+      return () => {
+        if (drawingsFetchAbort === controller) drawingsFetchAbort = undefined;
+        controller.abort();
+      };
+    },
+  );
+
+  createEffect(
+    () => ({
+      selected: selectedDrawingId(),
+      visible: drawingsVisible(),
+      tool: activeTool(),
+    }),
+    ({ selected, visible, tool }) => {
+      drawingsPrimitive?.setSelection(selected, hoveredDrawingId);
+      drawingsPrimitive?.setVisible(visible);
+      if (chartContainer) {
+        chartContainer.style.cursor = tool === "select" ? "" : "crosshair";
+      }
+    },
+  );
+
   const [countdownText, setCountdownText] = createSignal("");
 
   const getNextCandleCloseMs = (
@@ -1677,6 +2072,7 @@ export default function BTCChart() {
       btcData = mergedData;
       lastRenderedTs = mergedData[mergedData.length - 1].time as number;
       syncAllIndicators(true);
+      syncDrawingsContext();
     } catch (err) {
       if (controller.signal.aborted) return;
       if (generation !== dataGeneration) return;
@@ -1801,6 +2197,7 @@ export default function BTCChart() {
       btcData = merged;
       lastRenderedTs = merged[merged.length - 1].time as number;
       syncAllIndicators(true);
+      syncDrawingsContext();
       if (
         timeScale &&
         visibleRange &&
@@ -2459,6 +2856,7 @@ export default function BTCChart() {
           setCountdownText(formatCandleCountdown(targetInterval));
 
           syncAllIndicators(true);
+          syncDrawingsContext();
 
           if (isReset) {
             applyDefaultChartView();
@@ -2484,6 +2882,7 @@ export default function BTCChart() {
               setIsViewModified(false);
             }
             syncResetButtonOffsets();
+            drawingsPrimitive?.refresh();
           });
 
           connectWebSocket(iv, asset);
@@ -2605,6 +3004,10 @@ export default function BTCChart() {
     );
     candlestickSeries.attachPrimitive(extremesPrimitive);
 
+    drawingsPrimitive = new DrawingsPrimitive();
+    drawingsPrimitive.setVisible(untrack(() => drawingsVisible()));
+    candlestickSeries.attachPrimitive(drawingsPrimitive);
+
     volumeSeries = chart.addSeries(
       HistogramSeries,
       {
@@ -2687,6 +3090,368 @@ export default function BTCChart() {
     }
 
     srChannelPrimitive = new SRChannelPrimitive();
+
+    const getPlotBounds = () => {
+      if (!chart || !chartContainer) {
+        return { width: 0, height: 0 };
+      }
+      const priceScaleWidth = Math.max(
+        chart.priceScale("right").width(),
+        rsiPane?.visible() ? (rsiSeries?.priceScale().width() ?? 0) : 0,
+      );
+      const width = Math.max(0, chartContainer.clientWidth - priceScaleWidth);
+      const mainPane = chart.panes()[0];
+      const height = mainPane
+        ? mainPane.getHeight()
+        : Math.max(0, chartContainer.clientHeight - chart.timeScale().height());
+      return { width, height };
+    };
+
+    const pointerToAnchor = (
+      x: number,
+      y: number,
+      applyMagnet: boolean,
+    ): DrawingPoint | null => {
+      if (!chart || !candlestickSeries || btcData.length === 0) return null;
+      const ivSec = getIntervalSeconds(untrack(() => interval()));
+      const time = coordToTime(x, btcData, chart.timeScale(), ivSec);
+      const rawPrice = candlestickSeries.coordinateToPrice(y);
+      if (time === null || rawPrice === null || !Number.isFinite(rawPrice)) {
+        return null;
+      }
+      const price = snapPriceToCandle(
+        Number(rawPrice),
+        time,
+        btcData,
+        applyMagnet && untrack(() => magnetEnabled()),
+      );
+      return { time, price };
+    };
+
+    const handleDrawingPointerDown = (event: PointerEvent) => {
+      if (!chart || !chartContainer || !candlestickSeries) return;
+      if (!event.isPrimary) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+
+      const rect = chartContainer.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const bounds = getPlotBounds();
+      if (x < 0 || x > bounds.width || y < 0 || y > bounds.height) {
+        return;
+      }
+
+      const tool = untrack(() => activeTool());
+
+      if (tool === "ruler") {
+        const anchor = pointerToAnchor(x, y, true);
+        if (!anchor) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!rulerState || rulerState.locked) {
+          rulerState = { start: anchor, end: anchor, locked: false };
+        } else {
+          rulerState = { ...rulerState, end: anchor, locked: true };
+        }
+        drawingsPrimitive?.setRuler(rulerState);
+        return;
+      }
+
+      if (tool === "hline") {
+        const anchor = pointerToAnchor(x, y, true);
+        if (!anchor) return;
+        event.preventDefault();
+        event.stopPropagation();
+        createAndSaveDrawing("hline", [anchor]);
+        return;
+      }
+
+      if (
+        tool === "trend" ||
+        tool === "ray" ||
+        tool === "rect" ||
+        tool === "fib"
+      ) {
+        const anchor = pointerToAnchor(x, y, true);
+        if (!anchor) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!draftDrawing) {
+          draftDrawing = {
+            id: "draft",
+            symbol: untrack(() => activeAsset().symbol),
+            type: tool,
+            points: [anchor, anchor],
+            style: { ...DEFAULT_DRAWING_STYLE },
+            locked: false,
+          };
+          drawingsPrimitive?.setDraft(draftDrawing);
+        } else {
+          const first = draftDrawing.points[0];
+          draftDrawing = null;
+          drawingsPrimitive?.setDraft(null);
+          createAndSaveDrawing(tool, [first, anchor]);
+        }
+        return;
+      }
+
+      if (untrack(() => drawingsVisible())) {
+        const currentDrawings = untrack(() => drawings());
+        const hit = hitTestDrawings(
+          x,
+          y,
+          currentDrawings,
+          untrack(() => selectedDrawingId()),
+          projectDrawingPoint,
+          bounds.width,
+        );
+        if (hit) {
+          event.preventDefault();
+          event.stopPropagation();
+          rulerState = null;
+          drawingsPrimitive?.setRuler(null);
+          setSelectedDrawingId(hit.drawing.id);
+
+          if (!hit.drawing.locked) {
+            const startLogicalRaw = chart.timeScale().coordinateToLogical(x);
+            const startPriceRaw = candlestickSeries.coordinateToPrice(y);
+            if (startPriceRaw !== null && Number.isFinite(startPriceRaw)) {
+              dragState = {
+                drawingId: hit.drawing.id,
+                pointerId: event.pointerId,
+                kind: hit.kind,
+                handleIndex: hit.handleIndex,
+                startX: x,
+                startY: y,
+                startLogical:
+                  startLogicalRaw !== null ? Number(startLogicalRaw) : null,
+                startPrice: Number(startPriceRaw),
+                origPoints: hit.drawing.points.map((p) => ({ ...p })),
+                preSnapshot: cloneDrawings(currentDrawings),
+                moved: false,
+              };
+              chart.applyOptions({
+                handleScroll: {
+                  pressedMouseMove: false,
+                  horzTouchDrag: false,
+                  vertTouchDrag: false,
+                },
+              });
+              try {
+                chartContainer.setPointerCapture(event.pointerId);
+              } catch {
+                // best-effort
+              }
+            }
+          }
+          return;
+        }
+      }
+
+      setSelectedDrawingId(null);
+      if (rulerState) {
+        rulerState = null;
+        drawingsPrimitive?.setRuler(null);
+      }
+    };
+
+    const handleDrawingPointerMove = (event: PointerEvent) => {
+      if (!chart || !chartContainer || !candlestickSeries) return;
+      const rect = chartContainer.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+
+      if (dragState && event.pointerId === dragState.pointerId) {
+        if (
+          !dragState.moved &&
+          Math.hypot(x - dragState.startX, y - dragState.startY) > 2
+        ) {
+          dragState.moved = true;
+        }
+        if (!dragState.moved) return;
+
+        const currentList = untrack(() => drawings());
+        const idx = currentList.findIndex((d) => d.id === dragState?.drawingId);
+        if (idx < 0) return;
+        const ivSec = getIntervalSeconds(untrack(() => interval()));
+        let nextPoints: DrawingPoint[];
+
+        if (dragState.kind === "handle" && dragState.handleIndex >= 0) {
+          const anchor = pointerToAnchor(x, y, true);
+          if (!anchor) return;
+          nextPoints = dragState.origPoints.map((p, i) =>
+            i === dragState?.handleIndex ? anchor : { ...p },
+          );
+        } else {
+          const currLogicalRaw = chart.timeScale().coordinateToLogical(x);
+          const currPriceRaw = candlestickSeries.coordinateToPrice(y);
+          if (currPriceRaw === null || !Number.isFinite(currPriceRaw)) return;
+          const deltaPrice = Number(currPriceRaw) - dragState.startPrice;
+          const deltaLogical =
+            currLogicalRaw !== null && dragState.startLogical !== null
+              ? Number(currLogicalRaw) - dragState.startLogical
+              : 0;
+          nextPoints = dragState.origPoints.map((p) => {
+            const baseLogical = timeToLogical(p.time, btcData, ivSec);
+            const shiftedTime =
+              baseLogical !== null
+                ? (logicalToTime(baseLogical + deltaLogical, btcData, ivSec) ??
+                  p.time)
+                : p.time;
+            return {
+              time: shiftedTime,
+              price: p.price + deltaPrice,
+            };
+          });
+        }
+
+        const nextList = [...currentList];
+        nextList[idx] = { ...currentList[idx], points: nextPoints };
+        setDrawings(nextList);
+        drawingsPrimitive?.setDrawings(nextList);
+        return;
+      }
+
+      if (draftDrawing) {
+        const anchor = pointerToAnchor(x, y, true);
+        if (!anchor) return;
+        draftDrawing = {
+          ...draftDrawing,
+          points: [draftDrawing.points[0], anchor],
+        };
+        drawingsPrimitive?.setDraft(draftDrawing);
+        return;
+      }
+
+      if (rulerState && !rulerState.locked) {
+        const anchor = pointerToAnchor(x, y, true);
+        if (!anchor) return;
+        rulerState = { ...rulerState, end: anchor };
+        drawingsPrimitive?.setRuler(rulerState);
+        return;
+      }
+
+      if (
+        untrack(() => activeTool()) === "select" &&
+        untrack(() => drawingsVisible())
+      ) {
+        const bounds = getPlotBounds();
+        if (x >= 0 && x <= bounds.width && y >= 0 && y <= bounds.height) {
+          const hit = hitTestDrawings(
+            x,
+            y,
+            untrack(() => drawings()),
+            untrack(() => selectedDrawingId()),
+            projectDrawingPoint,
+            bounds.width,
+          );
+          const nextHover = hit?.drawing.id ?? null;
+          if (nextHover !== hoveredDrawingId) {
+            hoveredDrawingId = nextHover;
+            drawingsPrimitive?.setSelection(
+              untrack(() => selectedDrawingId()),
+              hoveredDrawingId,
+            );
+          }
+          if (hit) {
+            chartContainer.style.cursor = hit.drawing.locked
+              ? "pointer"
+              : hit.kind === "handle"
+                ? "grab"
+                : "move";
+          } else {
+            chartContainer.style.cursor = "";
+          }
+        } else if (hoveredDrawingId !== null) {
+          hoveredDrawingId = null;
+          drawingsPrimitive?.setSelection(
+            untrack(() => selectedDrawingId()),
+            null,
+          );
+          chartContainer.style.cursor = "";
+        }
+      }
+    };
+
+    const handleDrawingPointerUp = (event: PointerEvent) => {
+      if (!dragState || event.pointerId !== dragState.pointerId) return;
+      const finished = dragState;
+      dragState = undefined;
+      if (chart) {
+        chart.applyOptions({
+          handleScroll: {
+            pressedMouseMove: true,
+            horzTouchDrag: true,
+            vertTouchDrag: false,
+          },
+        });
+      }
+      try {
+        chartContainer?.releasePointerCapture(finished.pointerId);
+      } catch {
+        // already released
+      }
+      if (finished.moved) {
+        const currentList = untrack(() => drawings());
+        const updated = currentList.find((d) => d.id === finished.drawingId);
+        if (updated) {
+          const symbol = untrack(() => activeAsset().symbol);
+          pushUndoSnapshot(finished.preSnapshot);
+          drawingsCache.set(symbol, cloneDrawings(currentList));
+          void persistUpdateDrawing(
+            updated,
+            { points: updated.points },
+            finished.preSnapshot,
+          );
+        }
+      }
+    };
+
+    const handleDrawingKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (event.key === "Escape") {
+        if (draftDrawing) {
+          draftDrawing = null;
+          drawingsPrimitive?.setDraft(null);
+        }
+        if (rulerState) {
+          rulerState = null;
+          drawingsPrimitive?.setRuler(null);
+        }
+        if (untrack(() => activeTool()) !== "select") {
+          setActiveTool("select");
+        } else if (untrack(() => selectedDrawingId())) {
+          setSelectedDrawingId(null);
+        }
+        return;
+      }
+      if (event.key === "Delete" || event.key === "Backspace") {
+        if (untrack(() => selectedDrawingId())) {
+          event.preventDefault();
+          deleteSelectedDrawing();
+        }
+        return;
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        if (undoStack.length > 0) {
+          event.preventDefault();
+          undoLastDrawingAction();
+        }
+      }
+    };
 
     let lastTooltipTime: number | null = null;
     let cachedTooltipData: Omit<TooltipData, "x" | "y" | "snapY"> | null = null;
@@ -2857,9 +3622,16 @@ export default function BTCChart() {
       resizeObserver = new ResizeObserver(() => scheduleChartResize());
       resizeObserver.observe(chartContainer);
     }
+    chartContainer.addEventListener("pointerdown", handleDrawingPointerDown, {
+      capture: true,
+    });
     chartContainer.addEventListener("pointerdown", handlePanePointerDown);
+    window.addEventListener("pointermove", handleDrawingPointerMove);
+    window.addEventListener("pointerup", handleDrawingPointerUp);
+    window.addEventListener("pointercancel", handleDrawingPointerUp);
     window.addEventListener("pointerup", handlePanePointerUp);
     window.addEventListener("pointercancel", handlePanePointerUp);
+    window.addEventListener("keydown", handleDrawingKeyDown);
     window.addEventListener("resize", handleResize);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
@@ -2872,6 +3644,8 @@ export default function BTCChart() {
       cancelLiveUpdate();
       historyAbort?.abort();
       historyAbort = undefined;
+      drawingsFetchAbort?.abort();
+      drawingsFetchAbort = undefined;
       cancelTailSync();
       loadMoreAbort?.abort();
       loadMoreAbort = undefined;
@@ -2880,9 +3654,18 @@ export default function BTCChart() {
         ws = undefined;
         closeSocketQuietly(socket);
       }
+      chartContainer?.removeEventListener(
+        "pointerdown",
+        handleDrawingPointerDown,
+        { capture: true },
+      );
       chartContainer?.removeEventListener("pointerdown", handlePanePointerDown);
+      window.removeEventListener("pointermove", handleDrawingPointerMove);
+      window.removeEventListener("pointerup", handleDrawingPointerUp);
+      window.removeEventListener("pointercancel", handleDrawingPointerUp);
       window.removeEventListener("pointerup", handlePanePointerUp);
       window.removeEventListener("pointercancel", handlePanePointerUp);
+      window.removeEventListener("keydown", handleDrawingKeyDown);
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("error", handler);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -2894,6 +3677,9 @@ export default function BTCChart() {
       if (wsPingInterval !== undefined) window.clearInterval(wsPingInterval);
       if (rsiHeightSaveTimer !== undefined) {
         window.clearTimeout(rsiHeightSaveTimer);
+      }
+      if (drawingToastTimer !== undefined) {
+        window.clearTimeout(drawingToastTimer);
       }
       cancelAssetDrag();
       if (favoriteToastTimer !== undefined)
@@ -2922,6 +3708,7 @@ export default function BTCChart() {
         rsiPane = undefined;
         srChannelPrimitive = undefined;
         extremesPrimitive = undefined;
+        drawingsPrimitive = undefined;
       }
     };
   });
@@ -3773,198 +4560,229 @@ export default function BTCChart() {
         </div>
       </div>
 
-      <div class="chart-viewport relative w-full group cursor-crosshair touch-action-none bg-[var(--color-surface)]">
-        <div ref={chartContainer} class="w-full h-full" />
+      {/* ===== MAIN BODY: Left Drawing Rail + Chart Viewport ===== */}
+      <div class="flex items-stretch w-full">
+        <DrawingToolbar
+          activeTool={activeTool()}
+          onSelectTool={handleSelectTool}
+          magnetEnabled={magnetEnabled()}
+          onToggleMagnet={() => setMagnetEnabled((on) => !on)}
+          drawingsVisible={drawingsVisible()}
+          onToggleVisible={() => setDrawingsVisible((v) => !v)}
+          canUndo={undoCount() > 0}
+          onUndo={undoLastDrawingAction}
+          drawingCount={drawings().length}
+          onClearAll={clearAllDrawingsForSymbol}
+        />
 
-        {/* Floating Reset View Button (bottom-right of plot area) */}
-        <Show
-          when={
-            chartReady() &&
-            !(historyLoading() && historyState() === null) &&
-            historyState()?.result.status === "ready" &&
-            !error()
-          }
-        >
-          <button
-            type="button"
-            data-testid="chart-reset-view"
-            onClick={resetChartView}
-            aria-label="Reset chart zoom and position"
-            title="Reset chart zoom & position"
-            style={`right: ${resetBtnOffset().right}px; bottom: ${resetBtnOffset().bottom}px;`}
-            class={[
-              "absolute z-10 inline-flex h-7 w-7 items-center justify-center rounded-md border backdrop-blur-xs transition-[opacity,background-color,border-color,color,transform] duration-150 cursor-pointer active:scale-95",
-              isViewModified()
-                ? "opacity-95 bg-indigo-500/20 border-indigo-500/45 text-indigo-200 hover:bg-indigo-500/30 hover:border-indigo-400/70 hover:text-white shadow-lg"
-                : "opacity-65 hover:opacity-100 bg-[var(--color-surface-elevated)]/85 border-[var(--color-border)] text-slate-400 hover:bg-[var(--color-surface-hover)] hover:border-[var(--color-border-strong)] hover:text-white shadow-md",
-            ]}
+        <div class="chart-viewport relative flex-1 min-w-0 group cursor-crosshair touch-action-none bg-[var(--color-surface)]">
+          <div ref={chartContainer} class="w-full h-full" />
+
+          {/* Selected Drawing Style Bar */}
+          <Show when={selectedDrawing()}>
+            {(drawing) => (
+              <DrawingStyleBar
+                drawing={drawing()}
+                onUpdateStyle={updateSelectedStyle}
+                onToggleLock={toggleSelectedLock}
+                onDelete={deleteSelectedDrawing}
+                onClose={() => setSelectedDrawingId(null)}
+              />
+            )}
+          </Show>
+
+          {/* Floating Reset View Button (bottom-right of plot area) */}
+          <Show
+            when={
+              chartReady() &&
+              !(historyLoading() && historyState() === null) &&
+              historyState()?.result.status === "ready" &&
+              !error()
+            }
           >
-            <svg
-              class="h-3.5 w-3.5"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
+            <button
+              type="button"
+              data-testid="chart-reset-view"
+              onClick={resetChartView}
+              aria-label="Reset chart zoom and position"
+              title="Reset chart zoom & position"
+              style={`right: ${resetBtnOffset().right}px; bottom: ${resetBtnOffset().bottom}px;`}
+              class={[
+                "absolute z-10 inline-flex h-7 w-7 items-center justify-center rounded-md border backdrop-blur-xs transition-[opacity,background-color,border-color,color,transform] duration-150 cursor-pointer active:scale-95",
+                isViewModified()
+                  ? "opacity-95 bg-indigo-500/20 border-indigo-500/45 text-indigo-200 hover:bg-indigo-500/30 hover:border-indigo-400/70 hover:text-white shadow-lg"
+                  : "opacity-65 hover:opacity-100 bg-[var(--color-surface-elevated)]/85 border-[var(--color-border)] text-slate-400 hover:bg-[var(--color-surface-hover)] hover:border-[var(--color-border-strong)] hover:text-white shadow-md",
+              ]}
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d="M3 12a9 9 0 1 0 3-6.708L3 8"
-              />
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d="M3 3v5h5"
-              />
-            </svg>
-          </button>
-        </Show>
-
-        <Errored
-          fallback={(err, reset) => (
-            <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs">
-              <div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
-                Critical Failure: {String(err())}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  reset();
-                  retryCurrentError();
-                }}
-                class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
+              <svg
+                class="h-3.5 w-3.5"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
               >
-                Retry
-              </button>
-            </div>
-          )}
-        >
-          <Show when={historyLoading() && historyState() === null}>
-            <div class="absolute inset-0 z-20 flex items-center justify-center bg-[var(--color-surface)]/85 backdrop-blur-xs">
-              <div class="flex items-center gap-2.5 text-[11px] font-mono text-slate-400 uppercase tracking-wider">
-                <span class="w-4 h-4 rounded-full border-2 border-white/10 border-t-indigo-400 animate-spin" />
-                <span>Loading market</span>
-              </div>
-            </div>
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M3 12a9 9 0 1 0 3-6.708L3 8"
+                />
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M3 3v5h5"
+                />
+              </svg>
+            </button>
           </Show>
-          <HistoryBridge />
-        </Errored>
 
-        <Show when={error()}>
-          {(message) => (
-            <div
-              role="alert"
-              data-testid="chart-history-error"
-              class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs"
-            >
-              <div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
-                {message()}
+          <Errored
+            fallback={(err, reset) => (
+              <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs">
+                <div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
+                  Critical Failure: {String(err())}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    reset();
+                    retryCurrentError();
+                  }}
+                  class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
+                >
+                  Retry
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={retryCurrentError}
-                class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
+            )}
+          >
+            <Show when={historyLoading() && historyState() === null}>
+              <div class="absolute inset-0 z-20 flex items-center justify-center bg-[var(--color-surface)]/85 backdrop-blur-xs">
+                <div class="flex items-center gap-2.5 text-[11px] font-mono text-slate-400 uppercase tracking-wider">
+                  <span class="w-4 h-4 rounded-full border-2 border-white/10 border-t-indigo-400 animate-spin" />
+                  <span>Loading market</span>
+                </div>
+              </div>
+            </Show>
+            <HistoryBridge />
+          </Errored>
+
+          <Show when={error()}>
+            {(message) => (
+              <div
+                role="alert"
+                data-testid="chart-history-error"
+                class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs"
               >
-                Retry
-              </button>
-            </div>
-          )}
-        </Show>
+                <div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
+                  {message()}
+                </div>
+                <button
+                  type="button"
+                  onClick={retryCurrentError}
+                  class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </Show>
 
-        {/* Legend Overlay */}
-        <div class="absolute top-2 left-2.5 z-30 pointer-events-none flex flex-col gap-1 select-none overflow-hidden max-w-[calc(100%-24px)]">
-          <Show when={legendData()}>
-            {(t) => {
-              const summary = () => getLegendSummary(t());
-              return (
-                <>
-                  <div class="text-[10px] font-semibold leading-relaxed tabular-nums sm:hidden">
-                    <div class="text-slate-300">
-                      {activeAsset().symbol}/USDC · Hyperliquid ·{" "}
-                      {interval().toUpperCase()}
-                    </div>
-                    <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
-                      <span class={summary().color}>
-                        {summary().closePriceStr}
-                      </span>
-                      <span class={summary().color}>{summary().changeStr}</span>
-                      <span class={summary().color}>
-                        ({summary().changePctStr})
-                      </span>
-                      <Show when={indicators().volume}>
-                        <span class="text-slate-500">Vol</span>
-                        <span class={summary().color}>{t().volume}</span>
-                      </Show>
-                    </div>
-                  </div>
-
-                  <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-semibold whitespace-nowrap tabular-nums backdrop-blur-xs sm:flex">
-                    <span class="text-slate-200">
-                      {activeAsset().symbol}/USDC · {interval().toUpperCase()} ·
-                      Hyperliquid
-                    </span>
-                    <div class="flex items-center gap-1.5 ml-1 font-mono text-[10px]">
-                      <span class="text-slate-500 font-medium">O</span>
-                      <span class={t().changeColor}>{t().open}</span>
-                      <span class="text-slate-500 font-medium ml-1">H</span>
-                      <span class={t().changeColor}>{t().high}</span>
-                      <span class="text-slate-500 font-medium ml-1">L</span>
-                      <span class={t().changeColor}>{t().low}</span>
-                      <span class="text-slate-500 font-medium ml-1">C</span>
-                      <span class={summary().color}>
-                        {summary().closePriceStr}
-                      </span>
-                      <span class={[summary().color, "ml-1"]}>
-                        {summary().changeStr}
-                      </span>
-                      <span class={summary().color}>
-                        ({summary().changePctStr})
-                      </span>
-                      <Show when={indicators().volume}>
-                        <span class="text-slate-500 font-medium ml-1.5">
-                          Vol
+          {/* Legend Overlay */}
+          <div class="absolute top-2 left-2.5 z-30 pointer-events-none flex flex-col gap-1 select-none overflow-hidden max-w-[calc(100%-24px)]">
+            <Show when={legendData()}>
+              {(t) => {
+                const summary = () => getLegendSummary(t());
+                return (
+                  <>
+                    <div class="text-[10px] font-semibold leading-relaxed tabular-nums sm:hidden">
+                      <div class="text-slate-300">
+                        {activeAsset().symbol}/USDC · Hyperliquid ·{" "}
+                        {interval().toUpperCase()}
+                      </div>
+                      <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
+                        <span class={summary().color}>
+                          {summary().closePriceStr}
                         </span>
-                        <span class={summary().color}>{t().volume}</span>
-                      </Show>
+                        <span class={summary().color}>
+                          {summary().changeStr}
+                        </span>
+                        <span class={summary().color}>
+                          ({summary().changePctStr})
+                        </span>
+                        <Show when={indicators().volume}>
+                          <span class="text-slate-500">Vol</span>
+                          <span class={summary().color}>{t().volume}</span>
+                        </Show>
+                      </div>
                     </div>
-                  </div>
 
-                  <Show when={indicators().srChannel}>
-                    <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
-                      <span class="text-sky-300">SR Channel</span>
-                      <span class="flex items-center gap-1.5 text-slate-300">
-                        <span class="h-2.5 w-2.5 rounded-[3px] border border-[#f13d5e]/60 bg-[#f13d5e]/20" />
-                        Resistance
+                    <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-semibold whitespace-nowrap tabular-nums backdrop-blur-xs sm:flex">
+                      <span class="text-slate-200">
+                        {activeAsset().symbol}/USDC · {interval().toUpperCase()}{" "}
+                        · Hyperliquid
                       </span>
-                      <span class="flex items-center gap-1.5 text-slate-300">
-                        <span class="h-2.5 w-2.5 rounded-[3px] border border-[#00d68f]/60 bg-[#00d68f]/20" />
-                        Support
-                      </span>
-                      <span class="flex items-center gap-1.5 text-slate-300">
-                        <span class="h-2.5 w-2.5 rounded-[3px] border border-slate-400/55 bg-slate-400/18" />
-                        Inside
-                      </span>
+                      <div class="flex items-center gap-1.5 ml-1 font-mono text-[10px]">
+                        <span class="text-slate-500 font-medium">O</span>
+                        <span class={t().changeColor}>{t().open}</span>
+                        <span class="text-slate-500 font-medium ml-1">H</span>
+                        <span class={t().changeColor}>{t().high}</span>
+                        <span class="text-slate-500 font-medium ml-1">L</span>
+                        <span class={t().changeColor}>{t().low}</span>
+                        <span class="text-slate-500 font-medium ml-1">C</span>
+                        <span class={summary().color}>
+                          {summary().closePriceStr}
+                        </span>
+                        <span class={[summary().color, "ml-1"]}>
+                          {summary().changeStr}
+                        </span>
+                        <span class={summary().color}>
+                          ({summary().changePctStr})
+                        </span>
+                        <Show when={indicators().volume}>
+                          <span class="text-slate-500 font-medium ml-1.5">
+                            Vol
+                          </span>
+                          <span class={summary().color}>{t().volume}</span>
+                        </Show>
+                      </div>
                     </div>
-                  </Show>
 
-                  <Show when={indicators().rsi && rsiLegendValue() !== null}>
-                    <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex items-center gap-2 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
-                      <span class="text-violet-300">
-                        RSI({DEFAULT_RSI_PERIOD})
-                      </span>
-                      <span
-                        data-testid="rsi-legend-value"
-                        class="font-mono text-slate-100"
-                      >
-                        {(rsiLegendValue() ?? 0).toFixed(2)}
-                      </span>
-                    </div>
-                  </Show>
-                </>
-              );
-            }}
-          </Show>
+                    <Show when={indicators().srChannel}>
+                      <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
+                        <span class="text-sky-300">SR Channel</span>
+                        <span class="flex items-center gap-1.5 text-slate-300">
+                          <span class="h-2.5 w-2.5 rounded-[3px] border border-[#f13d5e]/60 bg-[#f13d5e]/20" />
+                          Resistance
+                        </span>
+                        <span class="flex items-center gap-1.5 text-slate-300">
+                          <span class="h-2.5 w-2.5 rounded-[3px] border border-[#00d68f]/60 bg-[#00d68f]/20" />
+                          Support
+                        </span>
+                        <span class="flex items-center gap-1.5 text-slate-300">
+                          <span class="h-2.5 w-2.5 rounded-[3px] border border-slate-400/55 bg-slate-400/18" />
+                          Inside
+                        </span>
+                      </div>
+                    </Show>
+
+                    <Show when={indicators().rsi && rsiLegendValue() !== null}>
+                      <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex items-center gap-2 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
+                        <span class="text-violet-300">
+                          RSI({DEFAULT_RSI_PERIOD})
+                        </span>
+                        <span
+                          data-testid="rsi-legend-value"
+                          class="font-mono text-slate-100"
+                        >
+                          {(rsiLegendValue() ?? 0).toFixed(2)}
+                        </span>
+                      </div>
+                    </Show>
+                  </>
+                );
+              }}
+            </Show>
+          </div>
         </div>
       </div>
 
@@ -3974,6 +4792,18 @@ export default function BTCChart() {
             role="alert"
             data-testid="favorite-save-error"
             class="toast-enter fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-lg border border-rose-500/40 bg-[#1a1014]/95 px-3.5 py-2 text-[11px] font-mono text-rose-100 shadow-2xl backdrop-blur-md"
+          >
+            {message()}
+          </div>
+        )}
+      </Show>
+
+      <Show when={drawingToast()}>
+        {(message) => (
+          <div
+            role="alert"
+            data-testid="drawing-save-error"
+            class="toast-enter fixed bottom-16 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-lg border border-amber-500/40 bg-[#1b1710]/95 px-3.5 py-2 text-[11px] font-mono text-amber-100 shadow-2xl backdrop-blur-md"
           >
             {message()}
           </div>
