@@ -98,6 +98,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   private drawings: readonly ChartDrawing[] = [];
   private draft: ChartDrawing | null = null;
   private ruler: RulerMeasurement | null = null;
+  private snapPreview: DrawingPoint | null = null;
   private selectedId: string | null = null;
   private hoveredId: string | null = null;
   private visible = true;
@@ -153,6 +154,17 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     this.attachedParams?.requestUpdate();
   }
 
+  setSnapPreview(point: DrawingPoint | null): void {
+    if (
+      this.snapPreview?.time === point?.time &&
+      this.snapPreview?.price === point?.price
+    ) {
+      return;
+    }
+    this.snapPreview = point;
+    this.attachedParams?.requestUpdate();
+  }
+
   setSelection(selectedId: string | null, hoveredId: string | null): void {
     if (this.selectedId === selectedId && this.hoveredId === hoveredId) return;
     this.selectedId = selectedId;
@@ -196,7 +208,8 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     const hasDrawings = this.visible && this.drawings.length > 0;
     const hasDraft = this.draft !== null;
     const hasRuler = this.ruler !== null;
-    if (!hasDrawings && !hasDraft && !hasRuler) return;
+    const hasSnap = this.snapPreview !== null;
+    if (!hasDrawings && !hasDraft && !hasRuler && !hasSnap) return;
 
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
       const width = mediaSize.width;
@@ -225,6 +238,21 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
 
       if (this.ruler) {
         this.drawRuler(context, this.ruler, width, height);
+      }
+
+      if (this.snapPreview) {
+        const pt = this.project(this.snapPreview);
+        if (pt) {
+          context.save();
+          context.beginPath();
+          context.arc(pt.x, pt.y, 5.5, 0, Math.PI * 2);
+          context.fillStyle = "rgba(245, 158, 11, 0.22)";
+          context.fill();
+          context.lineWidth = 1.75;
+          context.strokeStyle = "#f59e0b";
+          context.stroke();
+          context.restore();
+        }
       }
     });
   }
@@ -265,6 +293,8 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       drawing.style.lineWidth + (isSelected || isHovered ? 0.5 : 0),
     );
     const dash = getDashPattern(drawing.style.lineStyle);
+    const showFill = drawing.style.showFill !== false;
+    const baseFillOpacity = drawing.style.fillOpacity ?? 0.14;
 
     context.save();
     context.lineWidth = lineWidth;
@@ -279,7 +309,6 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       context.lineTo(paneWidth, y);
       context.stroke();
 
-      // Crisp right-edge price tag
       context.setLineDash([]);
       const labelText = formatCryptoPrice(drawing.points[0].price, "USD");
       context.font = LABEL_FONT;
@@ -290,7 +319,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       const tagY = Math.max(2, Math.min(paneHeight - tagH - 2, y - tagH / 2));
 
       roundedRectPath(context, tagX, tagY, tagW, tagH, 3);
-      context.fillStyle = hexToRgba(color, 0.9);
+      context.fillStyle = hexToRgba(color, 0.92);
       context.fill();
       context.fillStyle = "#f8fafc";
       context.textAlign = "left";
@@ -331,9 +360,10 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       const y = Math.min(a.y, b.y);
       const w = Math.max(Math.abs(b.x - a.x), 1);
       const h = Math.max(Math.abs(b.y - a.y), 1);
-      const fillAlpha = drawing.style.fillOpacity ?? 0.14;
-      context.fillStyle = hexToRgba(color, fillAlpha);
-      context.fillRect(x, y, w, h);
+      if (showFill) {
+        context.fillStyle = hexToRgba(color, baseFillOpacity);
+        context.fillRect(x, y, w, h);
+      }
       context.strokeRect(
         Math.round(x) + 0.5,
         Math.round(y) + 0.5,
@@ -348,11 +378,12 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       const spanX = Math.max(maxX - minX, 40);
       const drawEndX = minX + spanX;
       const series = this.attachedParams?.series;
+      const useRainbow = drawing.style.fibRainbow === true;
 
       if (series) {
-        // Diagonal anchor connector
+        // Subtle diagonal reference connector between the two swing points
         context.save();
-        context.strokeStyle = hexToRgba(color, 0.45);
+        context.strokeStyle = hexToRgba(color, 0.42);
         context.lineWidth = 1;
         context.setLineDash([4, 4]);
         context.beginPath();
@@ -361,32 +392,31 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
         context.stroke();
         context.restore();
 
-        // Level bands & lines
         let prevY: number | null = null;
         for (const level of FIB_LEVELS) {
           const levelPrice = getFibLevelPrice(p1, p2, level.ratio);
           const rawY = series.priceToCoordinate(levelPrice);
           if (rawY === null || !Number.isFinite(rawY)) continue;
           const y = Math.round(Number(rawY)) + 0.5;
+          const levelColor = useRainbow ? level.color : color;
 
-          if (prevY !== null) {
+          if (showFill && prevY !== null) {
             const bandTop = Math.min(prevY, y);
             const bandH = Math.abs(y - prevY);
             const isGolden = level.ratio === 0.618;
-            context.fillStyle = hexToRgba(level.color, isGolden ? 0.12 : 0.045);
+            const bandAlpha = isGolden
+              ? Math.min(0.22, baseFillOpacity * 1.35)
+              : Math.max(0.03, baseFillOpacity * 0.4);
+            context.fillStyle = hexToRgba(levelColor, bandAlpha);
             context.fillRect(minX, bandTop, spanX, bandH);
           }
           prevY = y;
 
+          // Honor user-chosen color, lineWidth, and lineStyle on ALL levels
           context.save();
-          context.strokeStyle = hexToRgba(level.color, 0.85);
-          context.lineWidth =
-            level.ratio === 0 || level.ratio === 1 || level.ratio === 0.618
-              ? 1.5
-              : 1;
-          context.setLineDash(
-            level.ratio === 0 || level.ratio === 1 ? [] : [4, 3],
-          );
+          context.strokeStyle = hexToRgba(levelColor, 0.92);
+          context.lineWidth = lineWidth;
+          context.setLineDash(dash);
           context.beginPath();
           context.moveTo(minX, y);
           context.lineTo(drawEndX, y);
@@ -398,12 +428,13 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
           context.textBaseline = "bottom";
           const labelW = context.measureText(text).width;
           const labelX =
-            drawEndX + labelW + 8 < paneWidth
+            drawEndX + labelW + 10 < paneWidth
               ? drawEndX + 5
               : Math.max(minX + 4, drawEndX - labelW - 4);
-          context.fillStyle = "rgba(14, 16, 23, 0.72)";
-          context.fillRect(labelX - 2, y - 13, labelW + 4, 12);
-          context.fillStyle = level.color;
+          roundedRectPath(context, labelX - 3, y - 14, labelW + 6, 13, 2);
+          context.fillStyle = "rgba(14, 16, 23, 0.82)";
+          context.fill();
+          context.fillStyle = levelColor;
           context.textAlign = "left";
           context.fillText(text, labelX, y - 2);
           context.restore();
@@ -457,7 +488,6 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       Math.round(h),
     );
 
-    // Center arrows
     context.strokeStyle = accent;
     context.lineWidth = 1.25;
     if (h > 10) {
@@ -480,7 +510,6 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       drawArrowHead(context, b.x, midY, b.x >= a.x ? 0 : Math.PI);
     }
 
-    // Compute stats
     const priceDelta = ruler.end.price - ruler.start.price;
     const pct =
       ruler.start.price > 0 ? (priceDelta / ruler.start.price) * 100 : 0;

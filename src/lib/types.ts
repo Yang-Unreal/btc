@@ -27,6 +27,8 @@ export type DrawingType = "trend" | "ray" | "hline" | "rect" | "fib";
 
 export type DrawingLineStyle = "solid" | "dashed" | "dotted";
 
+export type MagnetMode = "off" | "weak" | "strong";
+
 export interface DrawingPoint {
   time: number; // UTC timestamp in seconds
   price: number;
@@ -37,6 +39,8 @@ export interface DrawingStyle {
   lineWidth: number;
   lineStyle: DrawingLineStyle;
   fillOpacity?: number;
+  showFill?: boolean;
+  fibRainbow?: boolean;
 }
 
 export interface ChartDrawing {

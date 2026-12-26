@@ -1,10 +1,17 @@
 import type {
+  ISeriesApi,
   ITimeScaleApi,
   Logical,
+  SeriesType,
   Time,
   UTCTimestamp,
 } from "lightweight-charts";
-import type { ChartDrawing, DrawingPoint, DrawingStyle } from "../types";
+import type {
+  ChartDrawing,
+  DrawingPoint,
+  DrawingStyle,
+  MagnetMode,
+} from "../types";
 
 export interface OhlcCandle {
   time: UTCTimestamp | number;
@@ -28,6 +35,8 @@ export const DEFAULT_DRAWING_STYLE: DrawingStyle = {
   lineWidth: 2,
   lineStyle: "solid",
   fillOpacity: 0.14,
+  showFill: true,
+  fibRainbow: false,
 };
 
 export const FIB_LEVELS: readonly { ratio: number; color: string }[] = [
@@ -40,6 +49,8 @@ export const FIB_LEVELS: readonly { ratio: number; color: string }[] = [
   { ratio: 1, color: "#94a3b8" },
 ];
 
+export const WEAK_MAGNET_THRESHOLD_PX = 16;
+
 export interface ScreenPoint {
   x: number;
   y: number;
@@ -49,6 +60,11 @@ export interface DrawingHitResult {
   drawing: ChartDrawing;
   kind: "handle" | "body";
   handleIndex: number;
+}
+
+export interface MagnetSnapResult {
+  price: number;
+  snapped: boolean;
 }
 
 const getCandleTime = (candle: OhlcCandle): number => Number(candle.time);
@@ -81,10 +97,31 @@ export const findNearestCandleIndex = (
   return d1 < d0 ? idx + 1 : idx;
 };
 
+const getIntegerBarCoord = (
+  index: number,
+  timeScale: ITimeScaleApi<Time>,
+): number | null => {
+  const raw = timeScale.logicalToCoordinate(Math.round(index) as Logical);
+  return raw !== null && Number.isFinite(raw) ? Number(raw) : null;
+};
+
+const getLiveBarSpacing = (
+  candles: readonly OhlcCandle[],
+  timeScale: ITimeScaleApi<Time>,
+): number => {
+  if (candles.length >= 2) {
+    const lastIdx = candles.length - 1;
+    const x1 = getIntegerBarCoord(lastIdx, timeScale);
+    const x0 = getIntegerBarCoord(lastIdx - 1, timeScale);
+    if (x1 !== null && x0 !== null && x1 > x0) return x1 - x0;
+  }
+  const optSpacing = timeScale.options().barSpacing;
+  return Number.isFinite(optSpacing) && optSpacing > 0 ? optSpacing : 6;
+};
+
 /**
- * Convert a UTC timestamp (seconds) into a logical bar index, interpolating
- * smoothly between bars across timeframes and extrapolating into the future
- * right-offset area.
+ * Convert a UTC timestamp (seconds) into a continuous logical index.
+ * Used for bar-count measurement and shifting drawings when dragging body.
  */
 export const timeToLogical = (
   time: number,
@@ -127,23 +164,72 @@ export const logicalToTime = (
       getCandleTime(candles[lastIdx]) + (logical - lastIdx) * safeStep,
     );
   }
-  return getCandleTime(candles[Math.round(logical)]);
+  const floorIdx = Math.floor(logical);
+  const frac = logical - floorIdx;
+  if (floorIdx + 1 >= candles.length || frac <= 1e-6) {
+    return getCandleTime(
+      candles[Math.min(lastIdx, Math.max(0, Math.round(logical)))],
+    );
+  }
+  const t0 = getCandleTime(candles[floorIdx]);
+  const t1 = getCandleTime(candles[floorIdx + 1]);
+  return Math.round(t0 + (t1 - t0) * frac);
 };
 
+/**
+ * Pixel-exact time -> X coordinate mapping across ALL timeframes (both lower
+ * and higher!). Interpolates strictly between two integer bar coordinates in
+ * screen-pixel space so sub-bar timestamps (e.g. a 15m anchor viewed on 1h/4h)
+ * never collapse onto the same bar.
+ */
 export const timeToCoord = (
   time: number,
   candles: readonly OhlcCandle[],
   timeScale: ITimeScaleApi<Time>,
   intervalSeconds: number,
 ): number | null => {
-  const direct = timeScale.timeToCoordinate(time as UTCTimestamp);
-  if (direct !== null && Number.isFinite(direct)) return Number(direct);
-  const logical = timeToLogical(time, candles, intervalSeconds);
-  if (logical === null) return null;
-  const mapped = timeScale.logicalToCoordinate(logical as Logical);
-  return mapped !== null && Number.isFinite(mapped) ? Number(mapped) : null;
+  if (candles.length === 0 || !Number.isFinite(time)) return null;
+  const safeStep = intervalSeconds > 0 ? intervalSeconds : 30 * 86_400;
+  const firstTime = getCandleTime(candles[0]);
+  const lastIdx = candles.length - 1;
+  const lastTime = getCandleTime(candles[lastIdx]);
+
+  if (time <= firstTime) {
+    const firstX = getIntegerBarCoord(0, timeScale);
+    if (firstX === null) return null;
+    if (time === firstTime) return firstX;
+    const spacing = getLiveBarSpacing(candles, timeScale);
+    return firstX + ((time - firstTime) / safeStep) * spacing;
+  }
+
+  if (time >= lastTime) {
+    const lastX = getIntegerBarCoord(lastIdx, timeScale);
+    if (lastX === null) return null;
+    if (time === lastTime) return lastX;
+    const spacing = getLiveBarSpacing(candles, timeScale);
+    return lastX + ((time - lastTime) / safeStep) * spacing;
+  }
+
+  const i = findSurroundingIndex(candles, time);
+  const t0 = getCandleTime(candles[i]);
+  if (time === t0) {
+    return getIntegerBarCoord(i, timeScale);
+  }
+  const nextIdx = Math.min(lastIdx, i + 1);
+  const t1 = getCandleTime(candles[nextIdx]);
+  const x0 = getIntegerBarCoord(i, timeScale);
+  const x1 = getIntegerBarCoord(nextIdx, timeScale);
+  if (x0 !== null && x1 !== null && t1 > t0) {
+    const ratio = (time - t0) / (t1 - t0);
+    return x0 + (x1 - x0) * ratio;
+  }
+  return x0 ?? x1;
 };
 
+/**
+ * X coordinate -> continuous UTC timestamp (seconds). Allows placing anchors
+ * anywhere cleanly, including in the future right-offset whitespace.
+ */
 export const coordToTime = (
   x: number,
   candles: readonly OhlcCandle[],
@@ -158,28 +244,69 @@ export const coordToTime = (
   return typeof direct === "number" && Number.isFinite(direct) ? direct : null;
 };
 
-export const snapPriceToCandle = (
-  rawPrice: number,
-  time: number,
-  candles: readonly OhlcCandle[],
-  enabled: boolean,
-): number => {
-  if (!enabled || candles.length === 0) return rawPrice;
+/**
+ * TradingView-style 3-mode magnet:
+ * - "off":    Always free placement at rawPrice.
+ * - "weak":   Snaps ONLY when cursor Y is within thresholdPx (16px) of an
+ *             OHLC level on the hovered candle; free placement elsewhere.
+ * - "strong": Always snaps to the nearest OHLC level on the hovered candle.
+ */
+export const resolveMagnetSnap = (options: {
+  rawPrice: number;
+  pointerY: number;
+  time: number;
+  candles: readonly OhlcCandle[];
+  series: ISeriesApi<SeriesType, Time>;
+  mode: MagnetMode;
+  thresholdPx?: number;
+}): MagnetSnapResult => {
+  const {
+    rawPrice,
+    pointerY,
+    time,
+    candles,
+    series,
+    mode,
+    thresholdPx = WEAK_MAGNET_THRESHOLD_PX,
+  } = options;
+  if (mode === "off" || candles.length === 0) {
+    return { price: rawPrice, snapped: false };
+  }
+
   const idx = findNearestCandleIndex(candles, time);
-  if (idx < 0) return rawPrice;
+  if (idx < 0) return { price: rawPrice, snapped: false };
   const candle = candles[idx];
   const candidates = [candle.open, candle.high, candle.low, candle.close];
-  let best = rawPrice;
-  let bestDiff = Number.POSITIVE_INFINITY;
+
+  let bestPrice = rawPrice;
+  let bestPxDist = Number.POSITIVE_INFINITY;
+  let bestPriceDist = Number.POSITIVE_INFINITY;
+
   for (const candidate of candidates) {
     if (!Number.isFinite(candidate)) continue;
-    const diff = Math.abs(candidate - rawPrice);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      best = candidate;
+    const coordY = series.priceToCoordinate(candidate);
+    if (coordY !== null && Number.isFinite(coordY)) {
+      const pxDist = Math.abs(Number(coordY) - pointerY);
+      if (pxDist < bestPxDist) {
+        bestPxDist = pxDist;
+        bestPrice = candidate;
+      }
+    } else {
+      const priceDist = Math.abs(candidate - rawPrice);
+      if (priceDist < bestPriceDist) {
+        bestPriceDist = priceDist;
+        bestPrice = candidate;
+      }
     }
   }
-  return best;
+
+  if (mode === "strong") {
+    return { price: bestPrice, snapped: bestPrice !== rawPrice };
+  }
+  if (bestPxDist <= thresholdPx) {
+    return { price: bestPrice, snapped: true };
+  }
+  return { price: rawPrice, snapped: false };
 };
 
 export const distanceToSegment = (
@@ -268,14 +395,12 @@ export const hitTestDrawings = (
     if (pts.some((p) => p === null)) continue;
     const validPts = pts as ScreenPoint[];
 
-    // Handle check
     for (let i = 0; i < validPts.length; i++) {
       if (Math.hypot(x - validPts[i].x, y - validPts[i].y) <= handleRadius) {
         return { drawing, kind: "handle", handleIndex: i };
       }
     }
 
-    // Body check
     if (drawing.type === "hline" && validPts.length >= 1) {
       if (
         x >= 0 &&
@@ -314,7 +439,7 @@ export const hitTestDrawings = (
     } else if (drawing.type === "fib") {
       const minX = Math.min(a.x, b.x);
       const maxX = Math.max(a.x, b.x);
-      if (x >= minX - 6 && x <= maxX + 48) {
+      if (x >= minX - 8 && x <= maxX + 64) {
         for (const level of FIB_LEVELS) {
           const lp = getFibLevelPrice(
             drawing.points[0].price,

@@ -1,12 +1,17 @@
 import { createSignal, For, Show } from "solid-js";
 import { DRAWING_COLORS } from "../lib/drawings/geometry";
-import type { ChartDrawing, DrawingLineStyle, DrawingTool } from "../lib/types";
+import type {
+  ChartDrawing,
+  DrawingLineStyle,
+  DrawingTool,
+  MagnetMode,
+} from "../lib/types";
 
 interface DrawingToolbarProps {
   activeTool: DrawingTool;
   onSelectTool: (tool: DrawingTool) => void;
-  magnetEnabled: boolean;
-  onToggleMagnet: () => void;
+  magnetMode: MagnetMode;
+  onCycleMagnet: () => void;
   drawingsVisible: boolean;
   onToggleVisible: () => void;
   canUndo: boolean;
@@ -28,6 +33,12 @@ const TOOLS: readonly {
   { id: "fib", label: "Fib Retracement", hint: "2 pts" },
   { id: "ruler", label: "Measure (Ruler)", hint: "2 pts" },
 ];
+
+const MAGNET_TITLES: Record<MagnetMode, string> = {
+  off: "Magnet: Off (click for Weak · hold Ctrl/Cmd to bypass)",
+  weak: "Magnet: Weak — snaps within 16px of OHLC (click for Strong)",
+  strong: "Magnet: Strong — always snaps to OHLC (click to turn Off)",
+};
 
 const ToolIcon = (props: { tool: DrawingTool }) => (
   <svg
@@ -108,19 +119,22 @@ export function DrawingToolbar(props: DrawingToolbarProps) {
         }
       />
 
-      {/* Magnet */}
+      {/* 3-mode Magnet: off -> weak -> strong */}
       <button
         type="button"
         data-testid="drawing-toggle-magnet"
-        title={props.magnetEnabled ? "Magnet OHLC: On" : "Magnet OHLC: Off"}
-        aria-label="Toggle OHLC magnet"
-        aria-pressed={props.magnetEnabled}
-        onClick={() => props.onToggleMagnet()}
+        data-magnet-mode={props.magnetMode}
+        title={MAGNET_TITLES[props.magnetMode]}
+        aria-label={MAGNET_TITLES[props.magnetMode]}
+        aria-pressed={props.magnetMode !== "off"}
+        onClick={() => props.onCycleMagnet()}
         class={[
-          "inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors cursor-pointer",
-          props.magnetEnabled
-            ? "bg-amber-500/18 border-amber-500/45 text-amber-300"
-            : "border-transparent text-slate-400 hover:text-white hover:bg-white/[0.06]",
+          "relative inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors cursor-pointer",
+          props.magnetMode === "strong"
+            ? "bg-amber-500/28 border-amber-400/70 text-amber-200"
+            : props.magnetMode === "weak"
+              ? "bg-amber-500/12 border-amber-500/40 text-amber-300"
+              : "border-transparent text-slate-400 hover:text-white hover:bg-white/[0.06]",
         ]}
       >
         <svg
@@ -136,6 +150,18 @@ export function DrawingToolbar(props: DrawingToolbarProps) {
           <path d="M6 4v7a6 6 0 0012 0V4" />
           <path d="M6 8h4M14 8h4M6 4h4M14 4h4" />
         </svg>
+        <Show when={props.magnetMode !== "off"}>
+          <span
+            class={[
+              "absolute -bottom-0.5 -right-0.5 rounded px-0.5 text-[7px] font-mono font-bold leading-none",
+              props.magnetMode === "strong"
+                ? "bg-amber-400 text-[#0e1017]"
+                : "bg-amber-500/75 text-[#0e1017]",
+            ]}
+          >
+            {props.magnetMode === "strong" ? "S" : "W"}
+          </span>
+        </Show>
       </button>
 
       {/* Hide / Show all */}
@@ -291,7 +317,7 @@ export function DrawingToolbar(props: DrawingToolbarProps) {
 
   return (
     <>
-      {/* Desktop vertical left rail (TradingView style) */}
+      {/* Desktop vertical left rail */}
       <aside
         aria-label="Chart drawing tools"
         class="hidden sm:flex flex-col items-center gap-1 w-10 shrink-0 py-2 bg-[var(--color-surface)] border-r border-[var(--color-border)] z-40"
@@ -337,24 +363,39 @@ interface DrawingStyleBarProps {
 
 export function DrawingStyleBar(props: DrawingStyleBarProps) {
   const widths = [1, 2, 3];
-  const styles: DrawingLineStyle[] = ["solid", "dashed"];
+  const styles: { id: DrawingLineStyle; glyph: string; label: string }[] = [
+    { id: "solid", glyph: "—", label: "Solid" },
+    { id: "dashed", glyph: "╌", label: "Dashed" },
+    { id: "dotted", glyph: "⋯", label: "Dotted" },
+  ];
+
+  const hasFill = () =>
+    props.drawing.type === "rect" || props.drawing.type === "fib";
+  const isFib = () => props.drawing.type === "fib";
+  const fillOn = () => props.drawing.style.showFill !== false;
+  const rainbowOn = () => props.drawing.style.fibRainbow === true;
 
   return (
     <div
       data-testid="drawing-style-bar"
-      class="panel-enter absolute top-2 right-20 z-30 flex items-center gap-1.5 rounded-lg border border-[var(--color-border-strong)] bg-[var(--color-surface-elevated)]/95 px-2 py-1 shadow-2xl backdrop-blur-md"
+      class="panel-enter absolute top-2 right-20 z-30 flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--color-border-strong)] bg-[var(--color-surface-elevated)]/95 px-2 py-1 shadow-2xl backdrop-blur-md max-w-[calc(100%-6rem)]"
     >
-      {/* Colors */}
+      {/* Colors (for Fib, picking a color switches to uniform color so change is instant) */}
       <div class="flex items-center gap-1">
         <For each={DRAWING_COLORS}>
           {(hex) => (
             <button
               type="button"
               aria-label={`Color ${hex}`}
-              onClick={() => props.onUpdateStyle({ color: hex })}
+              onClick={() =>
+                props.onUpdateStyle(
+                  isFib() ? { color: hex, fibRainbow: false } : { color: hex },
+                )
+              }
               style={`background-color: ${hex};`}
               class={[
                 "h-3.5 w-3.5 rounded-full transition-transform cursor-pointer",
+                !(isFib() && rainbowOn()) &&
                 props.drawing.style.color.toLowerCase() === hex.toLowerCase()
                   ? "ring-2 ring-white/90 scale-110"
                   : "opacity-75 hover:opacity-100",
@@ -395,20 +436,56 @@ export function DrawingStyleBar(props: DrawingStyleBarProps) {
           {(st) => (
             <button
               type="button"
-              title={st}
-              onClick={() => props.onUpdateStyle({ lineStyle: st })}
+              title={st.label}
+              aria-label={st.label}
+              onClick={() => props.onUpdateStyle({ lineStyle: st.id })}
               class={[
-                "px-1.5 py-0.5 rounded text-[10px] font-mono uppercase transition-colors cursor-pointer",
-                props.drawing.style.lineStyle === st
+                "px-1.5 py-0.5 rounded text-[11px] font-mono transition-colors cursor-pointer",
+                props.drawing.style.lineStyle === st.id
                   ? "bg-indigo-500/25 text-indigo-200"
                   : "text-slate-400 hover:text-white hover:bg-white/[0.06]",
               ]}
             >
-              {st === "solid" ? "—" : "⋯"}
+              {st.glyph}
             </button>
           )}
         </For>
       </div>
+
+      <Show when={hasFill()}>
+        <span class="h-4 w-px bg-[var(--color-border)] mx-0.5" />
+        <button
+          type="button"
+          title="Toggle background fill"
+          aria-pressed={fillOn()}
+          onClick={() => props.onUpdateStyle({ showFill: !fillOn() })}
+          class={[
+            "px-1.5 py-0.5 rounded text-[10px] font-mono uppercase transition-colors cursor-pointer",
+            fillOn()
+              ? "bg-indigo-500/25 text-indigo-200"
+              : "text-slate-400 hover:text-white hover:bg-white/[0.06]",
+          ]}
+        >
+          BG
+        </button>
+      </Show>
+
+      <Show when={isFib()}>
+        <button
+          type="button"
+          title="Toggle classic multi-color Fib levels"
+          aria-pressed={rainbowOn()}
+          onClick={() => props.onUpdateStyle({ fibRainbow: !rainbowOn() })}
+          class={[
+            "px-1.5 py-0.5 rounded text-[10px] font-mono uppercase transition-colors cursor-pointer",
+            rainbowOn()
+              ? "bg-sky-500/25 text-sky-200"
+              : "text-slate-400 hover:text-white hover:bg-white/[0.06]",
+          ]}
+        >
+          Multi
+        </button>
+      </Show>
 
       <span class="h-4 w-px bg-[var(--color-border)] mx-0.5" />
 

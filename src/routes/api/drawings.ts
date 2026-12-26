@@ -76,10 +76,16 @@ const sanitizeStyle = (value: unknown): DrawingStyle => {
     VALID_LINE_STYLES.has(raw.lineStyle as DrawingLineStyle)
       ? (raw.lineStyle as DrawingLineStyle)
       : "solid";
-  const rawOpacity = Number(raw.fillOpacity);
   const style: DrawingStyle = { color, lineWidth, lineStyle };
+  const rawOpacity = Number(raw.fillOpacity);
   if (Number.isFinite(rawOpacity)) {
     style.fillOpacity = Math.max(0, Math.min(0.6, rawOpacity));
+  }
+  if (typeof raw.showFill === "boolean") {
+    style.showFill = raw.showFill;
+  }
+  if (typeof raw.fibRainbow === "boolean") {
+    style.fibRainbow = raw.fibRainbow;
   }
   return style;
 };
