@@ -43,20 +43,20 @@ export const INDICATOR_CONFIG = [
   {
     key: "volume",
     label: "Volume",
-    color: "bg-emerald-400/70",
-    textColor: "text-emerald-300",
+    color: "bg-[#00d68f]/75",
+    textColor: "text-[#00d68f]",
   },
   {
     key: "srChannel",
     label: "SR Channel",
-    color: "bg-sky-400/80",
-    textColor: "text-sky-300",
+    color: "bg-[#38bdf8]/80",
+    textColor: "text-[#38bdf8]",
   },
   {
     key: "rsi",
     label: "RSI (14)",
-    color: "bg-violet-400/85",
-    textColor: "text-violet-300",
+    color: "bg-[#818cf8]/85",
+    textColor: "text-[#c7d2fe]",
   },
 ];
 
@@ -67,40 +67,41 @@ export const SUPPORTED_ASSET_MAP = new Map<string, AssetConfig>(
 const STAR_PATH =
   "M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z";
 
-const IconPulse = () => (
-  <span class="relative flex h-2 w-2 mr-1.5" title="Live connected">
-    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60" />
-    <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
-  </span>
+const IconLiveDot = () => (
+  <span
+    class="inline-block h-2 w-2 rounded-full bg-[#00d68f] shrink-0"
+    title="Live WebSocket connected"
+    aria-label="Live WebSocket connected"
+  />
 );
 
-const IconWifiOff = () => (
+const IconOffline = () => (
   <svg
-    class="w-3.5 h-3.5 text-slate-400 mr-1.5"
+    class="w-3.5 h-3.5 text-[#64748b] shrink-0"
     fill="none"
     viewBox="0 0 24 24"
     stroke="currentColor"
-    stroke-width="2"
+    stroke-width="1.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
   >
     <title>Offline</title>
-    <path
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      d="M6 18L18 6M6 6l12 12"
-    />
+    <path d="M6 18L18 6M6 6l12 12" />
   </svg>
 );
 
 const IconChevronDown = () => (
   <svg
-    class="w-3.5 h-3.5 ml-0.5 text-slate-400"
+    class="w-3.5 h-3.5 text-[#94a3b8] shrink-0"
     fill="none"
     viewBox="0 0 24 24"
     stroke="currentColor"
-    stroke-width="2"
+    stroke-width="1.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
   >
     <title>Expand</title>
-    <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+    <path d="M6 9l6 6 6-6" />
   </svg>
 );
 
@@ -364,22 +365,22 @@ export function ChartHeader(props: ChartHeaderProps) {
       data-favorite-row
       data-favorite-symbol={asset.symbol}
       class={[
-        "w-full px-2.5 py-2 text-[11px] font-semibold hover:bg-white/[0.04] flex items-center justify-between gap-2 transition-colors border-l-2",
+        "w-full px-2.5 py-2 text-[12px] font-medium hover:bg-[var(--color-surface-hover)] flex items-center justify-between gap-2 transition-colors duration-100 border-l-2",
         props.activeAsset.symbol === asset.symbol
-          ? "border-indigo-500 bg-white/[0.05] text-white"
-          : "border-transparent text-slate-300",
+          ? "border-[#6366f1] bg-[#1e1f3a]/70 text-[#f1f5f9]"
+          : "border-transparent text-[#94a3b8]",
         draggingAsset() === asset.symbol
-          ? "opacity-90 bg-[var(--color-surface-hover)] shadow-lg rounded-md"
+          ? "opacity-95 bg-[var(--color-surface-hover)] shadow-lg rounded-[6px]"
           : "",
         dragOverAsset() === asset.symbol && draggingAsset() !== asset.symbol
-          ? "bg-indigo-500/10 ring-1 ring-inset ring-indigo-500/40"
+          ? "bg-[#1e1f3a] ring-1 ring-inset ring-[#6366f1]/50"
           : "",
       ]}
       style={favoriteRowStyle(asset.symbol)}
     >
       <button
         type="button"
-        class="touch-none cursor-grab active:cursor-grabbing p-1 -m-1 text-slate-500 hover:text-slate-300 shrink-0 rounded"
+        class="touch-none cursor-grab active:cursor-grabbing p-1 -m-1 text-[#64748b] hover:text-[#f1f5f9] shrink-0 rounded-[4px]"
         style="touch-action: none;"
         aria-label={`Drag ${asset.symbol} to reorder`}
         title="Drag to reorder"
@@ -397,26 +398,26 @@ export function ChartHeader(props: ChartHeaderProps) {
       </button>
       <button
         type="button"
-        class="flex items-center gap-1.5 min-w-0 flex-1 text-left py-0.5 rounded"
+        class="flex items-center gap-1 min-w-0 flex-1 text-left py-0.5 rounded-[4px]"
         onClick={() => selectAsset(asset)}
       >
         <span
           class={
             props.activeAsset.symbol === asset.symbol
-              ? "text-white"
-              : "text-slate-200"
+              ? "text-[#f8fafc] font-semibold"
+              : "text-[#f1f5f9]"
           }
         >
           {asset.symbol}
         </span>
-        <span class="text-[var(--color-text-dim)]">/USDC</span>
+        <span class="text-[#64748b] text-[11px]">/USDC</span>
       </button>
       <div class="flex items-center gap-0.5 shrink-0">
         <button
           type="button"
           aria-label="Pin to top"
           title="Pin to top"
-          class="p-1 hover:bg-white/[0.08] rounded transition-colors cursor-pointer text-slate-400 hover:text-amber-300"
+          class="p-1 hover:bg-[#1e1f3a] rounded-[4px] transition-colors cursor-pointer text-[#64748b] hover:text-[#f59e0b]"
           onClick={(event) => {
             event.stopPropagation();
             pinFavorite(asset.symbol);
@@ -427,28 +428,26 @@ export function ChartHeader(props: ChartHeaderProps) {
             fill="none"
             viewBox="0 0 24 24"
             stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
           >
             <title>Pin to top</title>
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M5 4h14M12 20V9m0 0l-4 4m4-4l4 4"
-            />
+            <path d="M5 4h14M12 20V9m0 0l-4 4m4-4l4 4" />
           </svg>
         </button>
         <button
           type="button"
           aria-label="Remove from favorites"
           title="Remove from favorites"
-          class="p-1 hover:bg-white/[0.08] rounded transition-colors cursor-pointer"
+          class="p-1 hover:bg-[#1e1f3a] rounded-[4px] transition-colors cursor-pointer"
           onClick={(event) => {
             event.stopPropagation();
             toggleFavorite(asset.symbol);
           }}
         >
           <svg
-            class="w-3.5 h-3.5 text-amber-400"
+            class="w-3.5 h-3.5 text-[#f59e0b]"
             data-star-state="filled"
             fill="currentColor"
             viewBox="0 0 20 20"
@@ -468,30 +467,30 @@ export function ChartHeader(props: ChartHeaderProps) {
         data-spot-row
         data-spot-symbol={asset.symbol}
         class={[
-          "w-full px-3 py-2 text-[11px] font-semibold hover:bg-white/[0.04] flex items-center justify-between gap-2 transition-colors border-l-2",
+          "w-full px-3 py-2 text-[12px] font-medium hover:bg-[var(--color-surface-hover)] flex items-center justify-between gap-2 transition-colors duration-100 border-l-2",
           props.activeAsset.symbol === asset.symbol
-            ? "border-indigo-500 bg-white/[0.05] text-white"
-            : "border-transparent text-slate-300",
+            ? "border-[#6366f1] bg-[#1e1f3a]/70 text-[#f1f5f9]"
+            : "border-transparent text-[#94a3b8]",
         ]}
       >
         <button
           type="button"
-          class="flex items-center gap-1.5 min-w-0 flex-1 text-left rounded"
+          class="flex items-center gap-1 min-w-0 flex-1 text-left rounded-[4px]"
           onClick={() => selectAsset(asset)}
         >
           <span
             class={
               props.activeAsset.symbol === asset.symbol
-                ? "text-white"
-                : "text-slate-200"
+                ? "text-[#f8fafc] font-semibold"
+                : "text-[#f1f5f9]"
             }
           >
             {asset.symbol}
           </span>
-          <span class="text-[var(--color-text-dim)]">/USDC</span>
+          <span class="text-[#64748b] text-[11px]">/USDC</span>
         </button>
         <div class="flex items-center gap-1.5">
-          <span class="font-mono text-[9px] text-[var(--color-text-dim)] shrink-0 uppercase">
+          <span class="font-mono text-[10px] text-[#64748b] shrink-0 uppercase">
             {asset.name}
           </span>
           <button
@@ -500,7 +499,7 @@ export function ChartHeader(props: ChartHeaderProps) {
               isFavorite() ? "Remove from favorites" : "Add to favorites"
             }
             title={isFavorite() ? "Remove from favorites" : "Add to favorites"}
-            class="p-1 hover:bg-white/[0.08] rounded transition-colors cursor-pointer"
+            class="p-1 hover:bg-[#1e1f3a] rounded-[4px] transition-colors cursor-pointer"
             onClick={(event) => {
               event.stopPropagation();
               toggleFavorite(asset.symbol);
@@ -510,13 +509,13 @@ export function ChartHeader(props: ChartHeaderProps) {
               class={[
                 "w-3.5 h-3.5",
                 isFavorite()
-                  ? "text-amber-400"
-                  : "text-slate-600 hover:text-slate-300",
+                  ? "text-[#f59e0b]"
+                  : "text-[#64748b] hover:text-[#f1f5f9]",
               ]}
               data-star-state={isFavorite() ? "filled" : "outline"}
               fill={isFavorite() ? "currentColor" : "none"}
               stroke={isFavorite() ? "none" : "currentColor"}
-              stroke-width={isFavorite() ? undefined : "1.5"}
+              stroke-width={isFavorite() ? undefined : "1.6"}
               viewBox="0 0 20 20"
             >
               <title>
@@ -541,12 +540,12 @@ export function ChartHeader(props: ChartHeaderProps) {
         tabindex={-1}
         role="button"
       />
-      <div class="panel-enter absolute left-0 top-full mt-1.5 w-64 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl z-50 overflow-hidden flex flex-col">
-        <div class="p-2 border-b border-[var(--color-border)]">
+      <div class="panel-enter absolute left-0 top-full mt-1.5 w-64 bg-[#171a24] border border-[#2b3042] rounded-[8px] shadow-2xl z-50 overflow-hidden flex flex-col">
+        <div class="p-2 border-b border-[#1c1f2b]">
           <input
             type="text"
             placeholder="Search pair..."
-            class="terminal-control w-full px-2.5 py-1.5 text-[11px] font-medium placeholder:text-slate-500"
+            class="terminal-control w-full px-2.5 py-1.5 text-[12px] font-medium placeholder:text-[#64748b]"
             value={assetSearchQuery()}
             onInput={(e) => setAssetSearchQuery(e.currentTarget.value)}
             onClick={(e) => e.stopPropagation()}
@@ -555,7 +554,7 @@ export function ChartHeader(props: ChartHeaderProps) {
         </div>
         <div class="max-h-80 overflow-y-auto overscroll-contain no-scrollbar py-1">
           <Show when={!assetSearchQuery() && favoriteAssetRows().length > 0}>
-            <div class="px-3 py-1.5 text-[9px] font-semibold text-amber-400 uppercase tracking-widest border-b border-[var(--color-border)] mb-1 flex items-center gap-1">
+            <div class="px-3 py-1.5 text-[10px] font-semibold text-[#f59e0b] uppercase tracking-widest border-b border-[#1c1f2b] mb-1 flex items-center gap-1">
               <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
                 <title>Favorites</title>
                 <path d={STAR_PATH} />
@@ -566,7 +565,7 @@ export function ChartHeader(props: ChartHeaderProps) {
               {(asset) => renderFavoriteAssetRow(asset)}
             </For>
           </Show>
-          <div class="px-3 py-1.5 text-[9px] font-semibold text-[var(--color-text-dim)] uppercase tracking-widest border-b border-[var(--color-border)] mb-1">
+          <div class="px-3 py-1.5 text-[10px] font-semibold text-[#64748b] uppercase tracking-widest border-b border-[#1c1f2b] mb-1">
             Spot Pairs
           </div>
           <For each={visibleAssets()}>
@@ -580,7 +579,7 @@ export function ChartHeader(props: ChartHeaderProps) {
   const renderIntervalMenu = (alignRight: boolean) => (
     <div
       class={[
-        "panel-enter absolute top-full mt-1.5 z-50 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl py-1 min-w-35",
+        "panel-enter absolute top-full mt-1.5 z-50 bg-[#171a24] border border-[#2b3042] rounded-[8px] shadow-2xl py-1 min-w-36",
         alignRight ? "right-0" : "left-0",
       ]}
     >
@@ -588,7 +587,7 @@ export function ChartHeader(props: ChartHeaderProps) {
         {(opt) => (
           <div
             data-interval-option={opt.value}
-            class="w-full flex items-center gap-2 px-3 py-1.5 text-[11px] text-slate-300 hover:bg-white/[0.05] transition-colors cursor-pointer"
+            class="w-full flex items-center gap-2 px-3 py-1.5 text-[12px] text-[#f1f5f9] hover:bg-[#1e1f3a]/60 transition-colors duration-100 cursor-pointer"
             onClick={() => {
               props.onSelectInterval(opt.value);
               setShowIntervalDropdown(false);
@@ -604,7 +603,7 @@ export function ChartHeader(props: ChartHeaderProps) {
           >
             <button
               type="button"
-              class="p-0.5 rounded"
+              class="p-0.5 rounded-[4px]"
               onClick={(e) => {
                 e.stopPropagation();
                 props.onToggleFavoriteInterval(opt.value);
@@ -626,8 +625,8 @@ export function ChartHeader(props: ChartHeaderProps) {
                 class={[
                   "w-3 h-3",
                   props.favoriteIntervals.includes(opt.value)
-                    ? "text-amber-400"
-                    : "text-slate-600",
+                    ? "text-[#f59e0b]"
+                    : "text-[#64748b]",
                 ]}
                 fill="currentColor"
                 viewBox="0 0 20 20"
@@ -649,20 +648,23 @@ export function ChartHeader(props: ChartHeaderProps) {
 
   return (
     <>
-      {/* ===== COMPACT LAYOUT ===== */}
-      <div class="relative z-50 bg-[var(--color-surface)] border-b border-[var(--color-border)] sm:hidden">
-        <div class="flex items-center justify-between px-4 pt-3 pb-2">
-          <div class="flex flex-col">
+      {/* ===== COMPACT LAYOUT (Mobile 3-row stack) ===== */}
+      <div class="relative z-50 bg-[#0e1017] border-b border-[#1c1f2b] rounded-t-[12px] p-2.5 flex flex-col gap-2 sm:hidden">
+        {/* Row 1: Pair + Price | Countdown + Live dot */}
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-col gap-0.5">
             <div class="relative">
               <button
                 type="button"
                 onClick={() =>
                   showAssetMenu() ? closeAssetMenu() : setShowAssetMenu(true)
                 }
-                class="flex items-center gap-1.5 text-sm font-bold text-white rounded-md"
+                class="inline-flex items-center gap-1 text-[#f1f5f9] w-fit rounded-[6px]"
               >
-                <span class="text-white">{props.activeAsset.symbol}</span>
-                <span class="text-[var(--color-text-dim)] font-medium">
+                <span class="text-[14px] font-semibold leading-5 tracking-[-0.1px] text-[#f1f5f9]">
+                  {props.activeAsset.symbol}
+                </span>
+                <span class="text-[12px] font-medium text-[#94a3b8]">
                   / USDC
                 </span>
                 <IconChevronDown />
@@ -671,7 +673,7 @@ export function ChartHeader(props: ChartHeaderProps) {
                 {renderAssetDropdownPanel()}
               </Show>
             </div>
-            <div class="text-[22px] font-mono font-bold text-[#00d68f] leading-tight mt-0.5 tabular-nums">
+            <div class="text-[20px] font-mono font-semibold text-[#00d68f] leading-6 tracking-[-0.3px] tabular-nums">
               {formatCryptoPrice(props.currentPrice, "USD")}
             </div>
           </div>
@@ -682,90 +684,90 @@ export function ChartHeader(props: ChartHeaderProps) {
                 aria-label="Updating chart data"
                 class="inline-flex h-5 w-5 items-center justify-center"
               >
-                <span class="w-3 h-3 rounded-full border-2 border-white/15 border-t-indigo-400 animate-spin" />
+                <span class="w-3 h-3 rounded-full border-2 border-[#2b3042] border-t-[#6366f1] animate-spin" />
               </span>
             </Show>
             <Show when={props.countdownText}>
               <span
                 data-testid="candle-countdown"
                 title="Time until current candle closes"
-                class="inline-flex items-center gap-1 rounded-md border border-[var(--color-border)] bg-white/[0.03] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-300 tabular-nums"
+                class="inline-flex items-center gap-1.5 h-7 rounded-[6px] border border-[#1c1f2b] bg-[#171a24] px-2 font-mono text-[12px] font-medium text-[#94a3b8] tabular-nums"
               >
                 <svg
-                  class="w-3 h-3 text-slate-400 shrink-0"
+                  class="w-3.5 h-3.5 text-[#94a3b8] shrink-0"
                   fill="none"
                   viewBox="0 0 24 24"
                   stroke="currentColor"
-                  stroke-width="1.8"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
                   aria-hidden="true"
                 >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    d="M12 6v6l4 2m6-2a10 10 0 11-20 0 10 10 0 0120 0z"
-                  />
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7v5l3 2" />
                 </svg>
                 {props.countdownText}
               </span>
             </Show>
-            {props.wsConnected ? <IconPulse /> : <IconWifiOff />}
+            {props.wsConnected ? <IconLiveDot /> : <IconOffline />}
           </div>
         </div>
 
-        <div class="flex items-center gap-1.5 px-4 pb-2 overflow-x-auto no-scrollbar">
-          <For each={props.favoriteIntervals}>
-            {(fav) => {
-              const opt = INTERVAL_OPTIONS.find((i) => i.value === fav);
-              return opt ? (
-                <button
-                  type="button"
-                  data-favorite-interval={opt.value}
-                  class={[
-                    "px-2.5 py-1.5 text-[12px] font-semibold rounded-md shrink-0 transition-colors",
-                    props.interval === opt.value
-                      ? "bg-[var(--color-accent)] text-white"
-                      : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200",
-                  ]}
-                  onClick={() => props.onSelectInterval(opt.value)}
-                >
-                  {opt.label}
-                </button>
-              ) : null;
-            }}
-          </For>
-          <div class="relative shrink-0 ml-auto" ref={compactIntervalRef}>
+        {/* Row 2: Timeframes + More */}
+        <div class="flex items-center justify-between gap-1">
+          <div class="flex items-center gap-1 overflow-x-auto no-scrollbar">
+            <For each={props.favoriteIntervals}>
+              {(fav) => {
+                const opt = INTERVAL_OPTIONS.find((i) => i.value === fav);
+                return opt ? (
+                  <button
+                    type="button"
+                    data-favorite-interval={opt.value}
+                    aria-pressed={props.interval === opt.value}
+                    class={[
+                      "h-7 rounded-[6px] shrink-0 font-mono text-[12px] font-medium tabular-nums transition-colors duration-100",
+                      props.interval === opt.value
+                        ? "px-2.5 bg-[#4f46e5] border border-[#6366f1] text-white"
+                        : "px-2 bg-transparent border border-transparent text-[#94a3b8] hover:text-[#f1f5f9] hover:bg-[#171a24]",
+                    ]}
+                    onClick={() => props.onSelectInterval(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ) : null;
+              }}
+            </For>
+          </div>
+          <div class="relative shrink-0" ref={compactIntervalRef}>
             <button
               type="button"
-              class="flex items-center gap-1 px-2.5 py-1.5 text-[12px] font-semibold rounded-md bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200 transition-colors"
+              aria-label="More intervals"
+              class="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] bg-[#171a24] border border-[#1c1f2b] hover:border-[#2b3042] text-[#94a3b8] hover:text-[#f1f5f9] transition-colors duration-100"
               onClick={() => setShowIntervalDropdown(!showIntervalDropdown())}
             >
               <svg
-                class="w-4 h-4"
+                class="w-3.5 h-3.5"
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
               >
-                <title>More options</title>
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="1.8"
-                  d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
-                />
+                <title>Favorite intervals</title>
+                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
               </svg>
               <svg
                 class="w-3 h-3"
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
               >
                 <title>Expand dropdown</title>
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M19 9l-7 7-7-7"
-                />
+                <path d="M6 9l6 6 6-6" />
               </svg>
             </button>
             <Show when={showIntervalDropdown() && props.isCompact}>
@@ -774,120 +776,124 @@ export function ChartHeader(props: ChartHeaderProps) {
           </div>
         </div>
 
-        <div class="px-4 pb-2.5">
-          <div class="relative">
-            <button
-              type="button"
-              onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
-              class={[
-                "flex items-center gap-2 px-3 py-2 rounded-md border text-[11px] font-semibold uppercase tracking-wider transition-[background-color,border-color,color] w-full justify-center",
-                activeOverlayLabels().length > 0
-                  ? "bg-indigo-500/[0.1] border-indigo-500/30 text-indigo-200"
-                  : "bg-white/[0.04] border-[var(--color-border)] text-slate-300 hover:bg-white/[0.08]",
-              ]}
+        {/* Row 3: Full-width Indicators trigger */}
+        <div class="relative">
+          <button
+            type="button"
+            onClick={() => setShowIndicatorMenu(!showIndicatorMenu())}
+            class={[
+              "w-full h-8 px-3 rounded-[6px] border flex items-center justify-center gap-2 text-[12px] font-medium tracking-wide transition-colors duration-100",
+              activeOverlayLabels().length > 0
+                ? "bg-[#171a24] border-[#2b3042] text-[#f1f5f9]"
+                : "bg-[#171a24] border-[#1c1f2b] text-[#94a3b8] hover:text-[#f1f5f9]",
+            ]}
+          >
+            <svg
+              class="w-3.5 h-3.5 text-[#c7d2fe]"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
             >
-              <svg
-                class="w-3.5 h-3.5"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-              >
-                <title>Indicators</title>
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
-                />
-              </svg>
-              <span>
-                {activeOverlayLabels().length > 0
-                  ? `Indicators · ${activeOverlayLabels().join(" · ")}`
-                  : "Select Indicators"}
-              </span>
-              <IconChevronDown />
-            </button>
-            <Show when={showIndicatorMenu() && props.isCompact}>
-              <div
-                class="fixed inset-0 z-40"
-                onClick={() => setShowIndicatorMenu(false)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ")
-                    setShowIndicatorMenu(false);
-                }}
-                tabindex={-1}
-                role="button"
-              />
-              <div class="panel-enter absolute left-0 right-0 top-full mt-1.5 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl z-50 py-1 max-h-[50vh] overflow-y-auto no-scrollbar">
-                <For each={INDICATOR_CONFIG}>
-                  {(ind) => (
-                    <button
-                      type="button"
-                      onClick={() => props.onToggleIndicator(ind.key)}
+              <title>Indicators</title>
+              <path d="M3 3v18h18" />
+              <path d="M7 15l4-4 4 3 5-6" />
+            </svg>
+            <span class="uppercase">
+              {activeOverlayLabels().length > 0
+                ? `Indicators · ${activeOverlayLabels().join(" · ")}`
+                : "Indicators"}
+            </span>
+            <IconChevronDown />
+          </button>
+          <Show when={showIndicatorMenu() && props.isCompact}>
+            <div
+              class="fixed inset-0 z-40"
+              onClick={() => setShowIndicatorMenu(false)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ")
+                  setShowIndicatorMenu(false);
+              }}
+              tabindex={-1}
+              role="button"
+            />
+            <div class="panel-enter absolute left-0 right-0 top-full mt-1.5 bg-[#171a24] border border-[#2b3042] rounded-[8px] shadow-2xl z-50 py-1 max-h-[50vh] overflow-y-auto no-scrollbar">
+              <For each={INDICATOR_CONFIG}>
+                {(ind) => (
+                  <button
+                    type="button"
+                    onClick={() => props.onToggleIndicator(ind.key)}
+                    class={[
+                      "w-full text-left px-4 py-2.5 text-[12px] font-medium uppercase tracking-wider transition-colors duration-100 flex items-center gap-3 hover:bg-[#1e1f3a]/60",
+                      props.indicators[ind.key]
+                        ? ind.textColor
+                        : "text-[#94a3b8]",
+                    ]}
+                  >
+                    <div
                       class={[
-                        "w-full text-left px-4 py-2.5 text-[11px] font-semibold uppercase tracking-widest transition-colors flex items-center gap-3 hover:bg-white/[0.05]",
+                        "w-2.5 h-2.5 rounded-[3px] shrink-0",
+                        ind.color,
                         props.indicators[ind.key]
-                          ? ind.textColor
-                          : "text-slate-400",
+                          ? "opacity-100"
+                          : "opacity-25",
                       ]}
-                    >
-                      <div
-                        class={[
-                          "w-2.5 h-2.5 rounded-sm shrink-0",
-                          ind.color,
-                          props.indicators[ind.key]
-                            ? "opacity-100"
-                            : "opacity-25",
-                        ]}
-                      />
-                      <span class="grow">{ind.label}</span>
-                      <Show when={props.indicators[ind.key]}>
-                        <svg
-                          class="w-3.5 h-3.5 text-indigo-400"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                          stroke="currentColor"
-                        >
-                          <title>Active</title>
-                          <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2.5"
-                            d="M5 13l4 4L19 7"
-                          />
-                        </svg>
-                      </Show>
-                    </button>
-                  )}
-                </For>
-              </div>
-            </Show>
-          </div>
+                    />
+                    <span class="grow">{ind.label}</span>
+                    <Show when={props.indicators[ind.key]}>
+                      <svg
+                        class="w-3.5 h-3.5 text-[#6366f1]"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        stroke-width="2.2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <title>Active</title>
+                        <path d="M5 13l4 4L19 7" />
+                      </svg>
+                    </Show>
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
         </div>
       </div>
 
-      {/* ===== WIDE LAYOUT ===== */}
-      <div class="relative z-50 hidden flex-wrap items-center justify-between px-2 py-1 bg-[var(--color-surface)] border-b border-[var(--color-border)] sm:flex">
-        <div class="flex items-center gap-1">
-          <div class="relative flex items-center gap-2 pr-3 pl-2 py-1 border-r border-[var(--color-border)] mr-2">
+      {/* ===== WIDE LAYOUT (Desktop 48px single-row toolbar) ===== */}
+      <div class="relative z-50 hidden h-12 items-center justify-between gap-3 px-3 bg-[#0e1017] border-b border-[#1c1f2b] rounded-t-[12px] sm:flex">
+        <div class="flex items-center gap-3">
+          {/* Pair + Price */}
+          <div class="relative flex items-center gap-2">
             <button
               type="button"
               onClick={() =>
                 showAssetMenu() ? closeAssetMenu() : setShowAssetMenu(true)
               }
-              class="flex items-center gap-1 text-xs font-bold text-white hover:text-indigo-300 transition-colors rounded-md px-1 py-0.5"
+              class="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] bg-transparent hover:bg-[#171a24] border border-transparent hover:border-[#1c1f2b] text-[#f1f5f9] transition-colors duration-100 cursor-pointer"
             >
-              {props.activeAsset.symbol}/USDC <IconChevronDown />
+              <span class="text-[14px] font-semibold tracking-[-0.1px] text-[#f1f5f9]">
+                {props.activeAsset.symbol}
+              </span>
+              <span class="text-[12px] font-medium text-[#94a3b8]">/ USDC</span>
+              <IconChevronDown />
             </button>
             <Show when={showAssetMenu() && !props.isCompact}>
               {renderAssetDropdownPanel()}
             </Show>
-            <div class="text-[13px] font-mono font-semibold text-[#00d68f] ml-1.5 min-w-[6.5rem] tabular-nums">
+            <span class="font-mono text-[14px] font-semibold text-[#00d68f] tracking-[-0.2px] min-w-[6.25rem] tabular-nums">
               {formatCryptoPrice(props.currentPrice, "USD")}
-            </div>
+            </span>
           </div>
 
-          <div class="flex items-center gap-1 mr-3">
+          <div class="w-px h-5 bg-[#1c1f2b] shrink-0" aria-hidden="true" />
+
+          {/* Timeframe Pills + Star */}
+          <div class="flex items-center gap-1">
             <For each={props.favoriteIntervals}>
               {(fav) => {
                 const opt = INTERVAL_OPTIONS.find((i) => i.value === fav);
@@ -895,11 +901,12 @@ export function ChartHeader(props: ChartHeaderProps) {
                   <button
                     type="button"
                     data-favorite-interval={opt.value}
+                    aria-pressed={props.interval === opt.value}
                     class={[
-                      "px-2 py-1 text-[11px] font-mono font-semibold rounded-md transition-colors",
+                      "inline-flex items-center justify-center h-7 px-2.5 rounded-[6px] font-mono text-[12px] font-medium tabular-nums transition-colors duration-100 cursor-pointer",
                       props.interval === opt.value
-                        ? "bg-[var(--color-accent)] text-white"
-                        : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-100",
+                        ? "bg-[#4f46e5] border border-[#6366f1] text-white"
+                        : "bg-transparent border border-transparent text-[#94a3b8] hover:text-[#f1f5f9] hover:bg-[#171a24]",
                     ]}
                     onClick={() => props.onSelectInterval(opt.value)}
                   >
@@ -911,7 +918,7 @@ export function ChartHeader(props: ChartHeaderProps) {
             <div class="relative" ref={wideIntervalRef}>
               <button
                 type="button"
-                class="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.05] transition-colors"
+                class="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[#94a3b8] hover:text-[#f1f5f9] hover:bg-[#171a24] transition-colors duration-100 cursor-pointer"
                 onClick={() => setShowIntervalDropdown(!showIntervalDropdown())}
                 aria-label="Manage favorite intervals"
               >
@@ -920,14 +927,24 @@ export function ChartHeader(props: ChartHeaderProps) {
                   fill="none"
                   viewBox="0 0 24 24"
                   stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
                 >
-                  <title>More options</title>
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="1.8"
-                    d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z"
-                  />
+                  <title>More intervals</title>
+                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                </svg>
+                <svg
+                  class="w-3 h-3"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <title>Expand</title>
+                  <path d="M6 9l6 6 6-6" />
                 </svg>
               </button>
               <Show when={showIntervalDropdown() && !props.isCompact}>
@@ -936,6 +953,9 @@ export function ChartHeader(props: ChartHeaderProps) {
             </div>
           </div>
 
+          <div class="w-px h-5 bg-[#1c1f2b] shrink-0" aria-hidden="true" />
+
+          {/* Indicators Menu Button */}
           <div class="relative">
             <button
               type="button"
@@ -943,31 +963,45 @@ export function ChartHeader(props: ChartHeaderProps) {
               aria-label="Indicators"
               title="Indicators"
               class={[
-                "flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold transition-[background-color,border-color,color] duration-150",
+                "inline-flex items-center gap-2 h-8 px-3 rounded-[6px] border text-[12px] font-medium transition-colors duration-100 cursor-pointer",
                 activeOverlayLabels().length > 0
-                  ? "bg-indigo-500/[0.12] border-indigo-500/35 text-indigo-200"
-                  : "border-transparent text-slate-400 hover:text-white hover:bg-white/[0.05]",
+                  ? "bg-[#171a24] border-[#1c1f2b] hover:border-[#2b3042] text-[#f1f5f9]"
+                  : "bg-transparent border-transparent hover:bg-[#171a24] hover:border-[#1c1f2b] text-[#94a3b8] hover:text-[#f1f5f9]",
               ]}
             >
               <svg
-                class="w-3.5 h-3.5"
+                class="w-3.5 h-3.5 text-[#c7d2fe]"
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
               >
                 <title>Indicators</title>
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16"
-                />
+                <path d="M3 3v18h18" />
+                <path d="M7 15l4-4 4 3 5-6" />
               </svg>
-              <Show when={activeOverlayLabels().length > 0}>
-                <span class="text-[10px] font-mono tracking-wider">
+              <Show
+                when={activeOverlayLabels().length > 0}
+                fallback={<span>Indicators</span>}
+              >
+                <span class="font-mono text-[12px] tracking-wide">
                   {activeOverlayLabels().join(" · ")}
                 </span>
               </Show>
+              <svg
+                class="w-3 h-3 text-[#94a3b8]"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <title>Expand</title>
+                <path d="M6 9l6 6 6-6" />
+              </svg>
             </button>
             <Show when={showIndicatorMenu() && !props.isCompact}>
               <div
@@ -980,22 +1014,22 @@ export function ChartHeader(props: ChartHeaderProps) {
                 tabindex={-1}
                 role="button"
               />
-              <div class="panel-enter absolute left-0 top-full mt-1.5 w-52 bg-[var(--color-surface-elevated)] border border-[var(--color-border-strong)] rounded-lg shadow-2xl z-50 py-1 max-h-[70vh] overflow-y-auto no-scrollbar">
+              <div class="panel-enter absolute left-0 top-full mt-1.5 w-52 bg-[#171a24] border border-[#2b3042] rounded-[8px] shadow-2xl z-50 py-1 max-h-[70vh] overflow-y-auto no-scrollbar">
                 <For each={INDICATOR_CONFIG}>
                   {(ind) => (
                     <button
                       type="button"
                       onClick={() => props.onToggleIndicator(ind.key)}
                       class={[
-                        "w-full text-left px-3 py-2 text-[10px] font-semibold uppercase tracking-widest transition-colors flex items-center gap-2.5 hover:bg-white/[0.05]",
+                        "w-full text-left px-3 py-2 text-[11px] font-medium uppercase tracking-wider transition-colors duration-100 flex items-center gap-2.5 hover:bg-[#1e1f3a]/60 cursor-pointer",
                         props.indicators[ind.key]
                           ? ind.textColor
-                          : "text-slate-400",
+                          : "text-[#94a3b8]",
                       ]}
                     >
                       <div
                         class={[
-                          "w-2 h-2 rounded-xs shrink-0",
+                          "w-2 h-2 rounded-[2px] shrink-0",
                           ind.color,
                           props.indicators[ind.key]
                             ? "opacity-100"
@@ -1004,7 +1038,7 @@ export function ChartHeader(props: ChartHeaderProps) {
                       />
                       <span class="grow">{ind.label}</span>
                       <Show when={props.indicators[ind.key]}>
-                        <div class="w-1.5 h-1.5 bg-indigo-400 rounded-full" />
+                        <div class="w-1.5 h-1.5 bg-[#6366f1] rounded-full" />
                       </Show>
                     </button>
                   )}
@@ -1014,14 +1048,15 @@ export function ChartHeader(props: ChartHeaderProps) {
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        {/* Right Cluster: Updating + Countdown + Live Dot */}
+        <div class="flex items-center gap-2.5">
           <Show when={props.isUpdating}>
             <span
               role="status"
               aria-live="polite"
-              class="panel-enter inline-flex items-center gap-1.5 rounded-md border border-indigo-500/25 bg-indigo-500/[0.08] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-indigo-200"
+              class="panel-enter inline-flex items-center gap-1.5 h-7 rounded-[6px] border border-[#6366f1]/40 bg-[#1e1f3a] px-2.5 font-mono text-[11px] font-medium uppercase tracking-wider text-[#c7d2fe]"
             >
-              <span class="w-2.5 h-2.5 rounded-full border border-white/15 border-t-indigo-400 animate-spin" />
+              <span class="w-2.5 h-2.5 rounded-full border border-[#2b3042] border-t-[#6366f1] animate-spin" />
               <span>Updating</span>
             </span>
           </Show>
@@ -1029,30 +1064,25 @@ export function ChartHeader(props: ChartHeaderProps) {
             <span
               data-testid="candle-countdown"
               title="Time until current candle closes"
-              class="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)] bg-white/[0.03] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-300 tabular-nums"
+              class="inline-flex items-center gap-1.5 h-7 rounded-[6px] border border-[#1c1f2b] bg-[#171a24] px-2.5 font-mono text-[12px] font-medium text-[#94a3b8] tabular-nums"
             >
               <svg
-                class="w-3 h-3 text-slate-400 shrink-0"
+                class="w-3.5 h-3.5 text-[#94a3b8] shrink-0"
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
-                stroke-width="1.8"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
                 aria-hidden="true"
               >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  d="M12 6v6l4 2m6-2a10 10 0 11-20 0 10 10 0 0120 0z"
-                />
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
               </svg>
               {props.countdownText}
             </span>
           </Show>
-          <div class="flex items-center gap-2 px-2 border-l border-[var(--color-border)]">
-            <div class="flex items-center">
-              {props.wsConnected ? <IconPulse /> : <IconWifiOff />}
-            </div>
-          </div>
+          {props.wsConnected ? <IconLiveDot /> : <IconOffline />}
         </div>
       </div>
     </>

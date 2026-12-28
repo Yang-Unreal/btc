@@ -94,12 +94,37 @@ interface TooltipData {
 }
 
 const INDICATOR_KEYS = ["volume", "srChannel", "rsi"] as const;
-const VOLUME_UP_COLOR = "rgba(0, 214, 143, 0.42)";
-const VOLUME_DOWN_COLOR = "rgba(241, 61, 94, 0.42)";
+const VOLUME_UP_COLOR = "rgba(0, 214, 143, 0.34)";
+const VOLUME_DOWN_COLOR = "rgba(241, 61, 94, 0.34)";
+
 const DEFAULT_VISIBLE_BARS = 100;
 const DEFAULT_BAR_SPACING = 6;
 const DEFAULT_RIGHT_OFFSET = 12;
+
+const DEFAULT_VISIBLE_BARS_MOBILE = 52;
+const DEFAULT_BAR_SPACING_MOBILE = 5;
+const DEFAULT_RIGHT_OFFSET_MOBILE = 5;
+const MOBILE_RSI_MAX_HEIGHT = 104;
+
 const MIN_BAR_SPACING = 0.5;
+
+const formatAxisPrice = (price: number, compact: boolean): string => {
+  if (!compact) return formatCryptoPrice(price, "USD");
+  if (!Number.isFinite(price)) return "—";
+  const abs = Math.abs(price);
+  if (abs >= 10_000) {
+    return Math.round(price).toLocaleString("en-US");
+  }
+  if (abs >= 1_000) {
+    return price.toLocaleString("en-US", {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 1,
+    });
+  }
+  return formatCryptoPrice(price, "USD")
+    .replace(/^\$/, "")
+    .replace(/^-\$/, "-");
+};
 
 const normalizeIndicators = (raw: unknown): Record<string, boolean> => {
   const source =
@@ -250,8 +275,8 @@ export default function BTCChart() {
   const [rsiLegendValue, setRsiLegendValue] = createSignal<number | null>(null);
   const [isViewModified, setIsViewModified] = createSignal(false);
   const [resetBtnOffset, setResetBtnOffset] = createSignal({
-    right: 86,
-    bottom: 38,
+    right: 64,
+    bottom: 34,
   });
   const [currentPrice, setCurrentPrice] = createSignal(0);
   const [chartReady, setChartReady] = createSignal(false);
@@ -282,6 +307,23 @@ export default function BTCChart() {
       drawingToastTimer = undefined;
       setDrawingToast(null);
     }, 4_000);
+  };
+
+  const getDefaultFrame = () => {
+    const compact = untrack(() => isCompact());
+    return {
+      visibleBars: compact ? DEFAULT_VISIBLE_BARS_MOBILE : DEFAULT_VISIBLE_BARS,
+      barSpacing: compact ? DEFAULT_BAR_SPACING_MOBILE : DEFAULT_BAR_SPACING,
+      rightOffset: compact ? DEFAULT_RIGHT_OFFSET_MOBILE : DEFAULT_RIGHT_OFFSET,
+    };
+  };
+
+  const getMainMargins = (compact: boolean) =>
+    compact ? { top: 0.14, bottom: 0.16 } : { top: 0.08, bottom: 0.22 };
+
+  const getEffectiveRsiHeight = (compact: boolean) => {
+    const base = clampRsiHeight(rsiTargetHeight);
+    return compact ? Math.min(base, MOBILE_RSI_MAX_HEIGHT) : base;
   };
 
   // Settings boot
@@ -396,7 +438,6 @@ export default function BTCChart() {
     })();
   };
 
-  // Modular drawing controller
   const drawingCtrl = createDrawingController({
     getSymbol: () => activeAsset().symbol,
     getInterval: () => interval(),
@@ -405,7 +446,6 @@ export default function BTCChart() {
     onToast: showDrawingToast,
   });
 
-  // Viewport helpers
   const syncResetButtonOffsets = () => {
     if (!chart) return;
     const mainWidth = chart.priceScale("right").width();
@@ -414,8 +454,8 @@ export default function BTCChart() {
       : 0;
     const rawPriceW = Math.max(mainWidth, rsiWidth);
     const rawTimeH = chart.timeScale().height();
-    const nextRight = rawPriceW > 0 ? Math.round(rawPriceW) + 10 : 86;
-    const nextBottom = rawTimeH > 0 ? Math.round(rawTimeH) + 10 : 38;
+    const nextRight = rawPriceW > 0 ? Math.round(rawPriceW) + 10 : 64;
+    const nextBottom = rawTimeH > 0 ? Math.round(rawTimeH) + 10 : 34;
     const prev = untrack(() => resetBtnOffset());
     if (nextRight !== prev.right || nextBottom !== prev.bottom) {
       setResetBtnOffset({ right: nextRight, bottom: nextBottom });
@@ -438,8 +478,9 @@ export default function BTCChart() {
       if (untrack(() => isViewModified())) setIsViewModified(false);
       return;
     }
-    const defaultFrom = Math.max(0, len - DEFAULT_VISIBLE_BARS);
-    const defaultTo = len - 1 + DEFAULT_RIGHT_OFFSET;
+    const { visibleBars, rightOffset } = getDefaultFrame();
+    const defaultFrom = Math.max(0, len - visibleBars);
+    const defaultTo = len - 1 + rightOffset;
     const defaultSpan = defaultTo - defaultFrom;
     const currentSpan = logicalRange.to - logicalRange.from;
     const next =
@@ -453,19 +494,18 @@ export default function BTCChart() {
 
   const applyDefaultChartView = () => {
     if (!chart || !candlestickSeries || btcData.length === 0) return;
+    const compact = untrack(() => isCompact());
+    const { visibleBars, barSpacing, rightOffset } = getDefaultFrame();
     const len = btcData.length;
     const timeScale = chart.timeScale();
-    timeScale.applyOptions({
-      barSpacing: DEFAULT_BAR_SPACING,
-      rightOffset: DEFAULT_RIGHT_OFFSET,
-    });
+    timeScale.applyOptions({ barSpacing, rightOffset });
     timeScale.setVisibleLogicalRange({
-      from: Math.max(0, len - DEFAULT_VISIBLE_BARS),
-      to: len - 1 + DEFAULT_RIGHT_OFFSET,
+      from: Math.max(0, len - visibleBars),
+      to: len - 1 + rightOffset,
     });
     candlestickSeries.priceScale().applyOptions({
       autoScale: true,
-      scaleMargins: { top: 0.08, bottom: 0.22 },
+      scaleMargins: getMainMargins(compact),
     });
     rsiSeries?.priceScale().applyOptions({
       autoScale: true,
@@ -475,6 +515,44 @@ export default function BTCChart() {
     setIsViewModified(false);
     scheduleResetButtonOffsetSync();
   };
+
+  // Reactively tune axis density, fonts & margins between mobile and desktop
+  createEffect(
+    () => ({ ready: chartReady(), compact: isCompact() }),
+    ({ ready, compact }) => {
+      if (!ready || !chart || !candlestickSeries) return;
+      chart.applyOptions({
+        layout: { fontSize: compact ? 10 : 12 },
+        rightPriceScale: {
+          minimumWidth: compact ? 46 : 72,
+          scaleMargins: getMainMargins(compact),
+        },
+      });
+      candlestickSeries.applyOptions({
+        priceFormat: {
+          type: "custom",
+          formatter: (price: number) => formatAxisPrice(price, compact),
+          minMove: 0.00000001,
+        },
+      });
+      volumeSeries?.priceScale().applyOptions({
+        scaleMargins: compact
+          ? { top: 0.85, bottom: 0 }
+          : { top: 0.83, bottom: 0 },
+      });
+      rsiSeries?.applyOptions({
+        priceFormat: {
+          type: "price",
+          precision: compact ? 1 : 2,
+          minMove: compact ? 0.1 : 0.01,
+        },
+      });
+      if (rsiPane?.visible()) {
+        rsiPane.setHeight(getEffectiveRsiHeight(compact));
+      }
+      scheduleResetButtonOffsetSync();
+    },
+  );
 
   // Settings DB sync
   onSettled(() => {
@@ -490,7 +568,11 @@ export default function BTCChart() {
           const savedHeight = clampRsiHeight(settingsData.indicatorHeights.rsi);
           rsiTargetHeight = savedHeight;
           lastSavedRsiHeight = savedHeight;
-          if (rsiPane?.visible()) rsiPane.setHeight(savedHeight);
+          if (rsiPane?.visible()) {
+            rsiPane.setHeight(
+              getEffectiveRsiHeight(untrack(() => isCompact())),
+            );
+          }
         }
         if (settingsData.activeAsset) {
           const asset = SUPPORTED_ASSET_MAP.get(settingsData.activeAsset);
@@ -689,7 +771,7 @@ export default function BTCChart() {
   };
 
   const scheduleSaveRsiHeight = (height: number) => {
-    if (!untrack(() => settingsLoaded())) return;
+    if (!untrack(() => settingsLoaded()) || untrack(() => isCompact())) return;
     const clamped = clampRsiHeight(height);
     if (lastSavedRsiHeight === clamped) return;
     rsiTargetHeight = clamped;
@@ -727,7 +809,7 @@ export default function BTCChart() {
     const wasHidden = !rsiPane.visible();
     if (wasHidden) {
       rsiPane.setVisible(true);
-      rsiPane.setHeight(clampRsiHeight(rsiTargetHeight));
+      rsiPane.setHeight(getEffectiveRsiHeight(untrack(() => isCompact())));
     }
     if (data.length === 0) {
       rsiClosedState = null;
@@ -808,7 +890,7 @@ export default function BTCChart() {
       visible: !!untrack(() => indicators()).volume,
     });
     candlestickSeries.priceScale().applyOptions({
-      scaleMargins: { top: 0.08, bottom: 0.22 },
+      scaleMargins: getMainMargins(untrack(() => isCompact())),
     });
     syncSRChannels(btcData, forceRsiRecompute);
     syncRsiIndicator(btcData, forceRsiRecompute);
@@ -846,7 +928,7 @@ export default function BTCChart() {
       volume: formatLegendVolume(last.volume),
       currencySymbol: "$",
       changeColor:
-        last.close >= last.open ? "text-emerald-400" : "text-rose-400",
+        last.close >= last.open ? "text-[#00d68f]" : "text-[#f13d5e]",
       openRaw: last.open,
       closeRaw: last.close,
       x: 0,
@@ -1476,20 +1558,6 @@ export default function BTCChart() {
     setHistoryRetry((attempt) => attempt + 1);
   };
 
-  createEffect(
-    () => chartReady(),
-    (ready) => {
-      if (ready && candlestickSeries) {
-        candlestickSeries.applyOptions({
-          priceFormat: {
-            type: "custom",
-            formatter: (price: number) => formatCryptoPrice(price, "USD"),
-          },
-        });
-      }
-    },
-  );
-
   const isUpdating = () => historyLoading() && historyState() !== null;
 
   const HistoryBridge = () => {
@@ -1539,7 +1607,7 @@ export default function BTCChart() {
           setCurrentPrice(cloned[cloned.length - 1].close);
           candlestickSeries.priceScale().applyOptions({
             autoScale: true,
-            scaleMargins: { top: 0.08, bottom: 0.22 },
+            scaleMargins: getMainMargins(untrack(() => isCompact())),
           });
         }
 
@@ -1578,10 +1646,11 @@ export default function BTCChart() {
           indicatorRafId = null;
           suppressLoadMore = false;
           if (isReset && chart && btcData.length > 0) {
+            const { visibleBars, rightOffset } = getDefaultFrame();
             const len = btcData.length;
             chart.timeScale().setVisibleLogicalRange({
-              from: Math.max(0, len - DEFAULT_VISIBLE_BARS),
-              to: len - 1 + DEFAULT_RIGHT_OFFSET,
+              from: Math.max(0, len - visibleBars),
+              to: len - 1 + rightOffset,
             });
             setIsViewModified(false);
           }
@@ -1625,19 +1694,23 @@ export default function BTCChart() {
     };
     window.addEventListener("error", errorHandler);
 
+    const startCompact = window.innerWidth < 640;
+    setIsCompact(startCompact);
+
     chart = createChart(chartContainer, {
       layout: {
-        background: { color: "#0e1017" },
-        textColor: "#8f98ab",
+        background: { color: "#08090d" },
+        textColor: "#94a3b8",
+        fontSize: startCompact ? 10 : 12,
         panes: {
           enableResize: true,
-          separatorColor: "rgba(255, 255, 255, 0.08)",
-          separatorHoverColor: "rgba(99, 102, 241, 0.55)",
+          separatorColor: "#1c1f2b",
+          separatorHoverColor: "#6366f1",
         },
       },
       grid: {
-        vertLines: { color: "rgba(255, 255, 255, 0.035)" },
-        horzLines: { color: "rgba(255, 255, 255, 0.035)" },
+        vertLines: { color: "#141722" },
+        horzLines: { color: "#141722" },
       },
       width: chartContainer.clientWidth,
       height: chartContainer.clientHeight,
@@ -1657,14 +1730,19 @@ export default function BTCChart() {
       timeScale: {
         timeVisible: true,
         secondsVisible: false,
-        borderColor: "rgba(255, 255, 255, 0.08)",
-        rightOffset: DEFAULT_RIGHT_OFFSET,
-        barSpacing: DEFAULT_BAR_SPACING,
+        borderColor: "#1c1f2b",
+        rightOffset: startCompact
+          ? DEFAULT_RIGHT_OFFSET_MOBILE
+          : DEFAULT_RIGHT_OFFSET,
+        barSpacing: startCompact
+          ? DEFAULT_BAR_SPACING_MOBILE
+          : DEFAULT_BAR_SPACING,
         minBarSpacing: MIN_BAR_SPACING,
       },
       rightPriceScale: {
-        borderColor: "rgba(255, 255, 255, 0.08)",
-        scaleMargins: { top: 0.08, bottom: 0.22 },
+        borderColor: "#1c1f2b",
+        minimumWidth: startCompact ? 46 : 72,
+        scaleMargins: getMainMargins(startCompact),
       },
       handleScale: { axisPressedMouseMove: true },
       handleScroll: { vertTouchDrag: false },
@@ -1680,7 +1758,7 @@ export default function BTCChart() {
         wickDownColor: "#f13d5e",
         priceFormat: {
           type: "custom",
-          formatter: (price: number) => formatCryptoPrice(price, "USD"),
+          formatter: (price: number) => formatAxisPrice(price, startCompact),
           minMove: 0.00000001,
         },
       },
@@ -1707,7 +1785,7 @@ export default function BTCChart() {
     volumeSeries = chart.addSeries(
       HistogramSeries,
       {
-        color: "#26a69a",
+        color: "#00d68f",
         priceFormat: { type: "volume" },
         priceScaleId: "volume",
         priceLineVisible: false,
@@ -1716,21 +1794,27 @@ export default function BTCChart() {
       0,
     );
     volumeSeries.priceScale().applyOptions({
-      scaleMargins: { top: 0.83, bottom: 0 },
+      scaleMargins: startCompact
+        ? { top: 0.85, bottom: 0 }
+        : { top: 0.83, bottom: 0 },
       visible: false,
     });
 
     rsiSeries = chart.addSeries(
       LineSeries,
       {
-        color: "#a78bfa",
+        color: "#818cf8",
         lineWidth: 2,
         priceScaleId: "right",
         crosshairMarkerVisible: true,
         crosshairMarkerRadius: 3,
         priceLineVisible: false,
         lastValueVisible: true,
-        priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+        priceFormat: {
+          type: "price",
+          precision: startCompact ? 1 : 2,
+          minMove: startCompact ? 0.1 : 0.01,
+        },
         autoscaleInfoProvider: () => ({
           priceRange: { minValue: 0, maxValue: 100 },
         }),
@@ -1739,11 +1823,11 @@ export default function BTCChart() {
     );
     rsiSeries.priceScale().applyOptions({
       scaleMargins: { top: 0.1, bottom: 0.1 },
-      borderColor: "rgba(255, 255, 255, 0.08)",
+      borderColor: "#1c1f2b",
     });
     rsiSeries.createPriceLine({
       price: 70,
-      color: "rgba(241, 61, 94, 0.55)",
+      color: "rgba(241, 61, 94, 0.38)",
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: false,
@@ -1751,7 +1835,7 @@ export default function BTCChart() {
     });
     rsiSeries.createPriceLine({
       price: 50,
-      color: "rgba(148, 163, 184, 0.35)",
+      color: "#1c1f2b",
       lineWidth: 1,
       lineStyle: LineStyle.Dotted,
       axisLabelVisible: false,
@@ -1759,7 +1843,7 @@ export default function BTCChart() {
     });
     rsiSeries.createPriceLine({
       price: 30,
-      color: "rgba(0, 214, 143, 0.55)",
+      color: "rgba(0, 214, 143, 0.38)",
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: false,
@@ -1770,7 +1854,7 @@ export default function BTCChart() {
       rsiPane.setPreserveEmptyPane(true);
       const startVisible = !!untrack(() => indicators()).rsi;
       rsiPane.setVisible(startVisible);
-      if (startVisible) rsiPane.setHeight(clampRsiHeight(rsiTargetHeight));
+      if (startVisible) rsiPane.setHeight(getEffectiveRsiHeight(startCompact));
     }
 
     srChannelPrimitive = new SRChannelPrimitive();
@@ -1856,7 +1940,7 @@ export default function BTCChart() {
         changePct: `${change >= 0 ? "+" : ""}${pct.toFixed(2)}%`,
         volume: formatLegendVolume(vol?.value),
         currencySymbol: "$",
-        changeColor: change >= 0 ? "text-emerald-400" : "text-rose-400",
+        changeColor: change >= 0 ? "text-[#00d68f]" : "text-[#f13d5e]",
       };
       const snapY = candlestickSeries.priceToCoordinate(candle.close);
       setLegendData({
@@ -2005,7 +2089,7 @@ export default function BTCChart() {
   );
 
   return (
-    <div class="directive-card overflow-hidden">
+    <div class="directive-card">
       <ChartHeader
         activeAsset={activeAsset()}
         onSelectAsset={(asset) => setActiveAsset(asset)}
@@ -2036,7 +2120,9 @@ export default function BTCChart() {
       />
 
       <div class="flex items-stretch w-full">
+        {/* Desktop left vertical drawing rail */}
         <DrawingToolbar
+          variant="rail"
           activeTool={drawingCtrl.activeTool()}
           onSelectTool={drawingCtrl.selectTool}
           magnetMode={drawingCtrl.magnetMode()}
@@ -2049,12 +2135,17 @@ export default function BTCChart() {
           onClearAll={drawingCtrl.clearAllForSymbol}
         />
 
-        <div class="chart-viewport relative flex-1 min-w-0 group cursor-crosshair touch-action-none bg-[var(--color-surface)]">
+        <div
+          data-rsi={indicators().rsi ? "true" : "false"}
+          class="chart-viewport relative flex-1 min-w-0 group cursor-crosshair touch-action-none bg-[#08090d] overflow-hidden sm:rounded-br-[12px]"
+        >
           <div ref={chartContainer} class="w-full h-full" />
 
+          {/* Desktop floating style bar (clears legend & right axis) */}
           <Show when={drawingCtrl.selectedDrawing()}>
             {(drawing) => (
               <DrawingStyleBar
+                variant="floating"
                 drawing={drawing()}
                 onUpdateStyle={drawingCtrl.updateSelectedStyle}
                 onToggleLock={drawingCtrl.toggleSelectedLock}
@@ -2064,6 +2155,7 @@ export default function BTCChart() {
             )}
           </Show>
 
+          {/* Subtle floating Reset View button */}
           <Show
             when={
               chartReady() &&
@@ -2077,41 +2169,35 @@ export default function BTCChart() {
               data-testid="chart-reset-view"
               onClick={applyDefaultChartView}
               aria-label="Reset chart zoom and position"
-              title="Reset chart zoom & position"
+              title="Reset view"
               style={`right: ${resetBtnOffset().right}px; bottom: ${resetBtnOffset().bottom}px;`}
               class={[
-                "absolute z-10 inline-flex h-7 w-7 items-center justify-center rounded-md border backdrop-blur-xs transition-[opacity,background-color,border-color,color,transform] duration-150 cursor-pointer active:scale-95",
+                "absolute z-10 inline-flex w-8 h-8 items-center justify-center rounded-[8px] border transition-colors duration-100 cursor-pointer active:scale-95",
                 isViewModified()
-                  ? "opacity-95 bg-indigo-500/20 border-indigo-500/45 text-indigo-200 hover:bg-indigo-500/30 hover:border-indigo-400/70 hover:text-white shadow-lg"
-                  : "opacity-65 hover:opacity-100 bg-[var(--color-surface-elevated)]/85 border-[var(--color-border)] text-slate-400 hover:bg-[var(--color-surface-hover)] hover:border-[var(--color-border-strong)] hover:text-white shadow-md",
+                  ? "bg-[#171a24] border-[#6366f1] text-[#c7d2fe] hover:bg-[#1e1f3a]"
+                  : "bg-[#171a24]/85 border-[#2b3042] text-[#94a3b8] hover:border-[#6366f1] hover:text-[#c7d2fe]",
               ]}
             >
               <svg
-                class="h-3.5 w-3.5"
+                class="w-4 h-4"
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
-                stroke-width="2"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
                 aria-hidden="true"
               >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  d="M3 12a9 9 0 1 0 3-6.708L3 8"
-                />
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  d="M3 3v5h5"
-                />
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
               </svg>
             </button>
           </Show>
 
           <Errored
             fallback={(err, reset) => (
-              <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs">
-                <div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
+              <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0e1017]/95">
+                <div class="badge-directive text-[#f13d5e] border-[#f13d5e]/40 px-4 py-2.5">
                   Critical Failure: {String(err())}
                 </div>
                 <button
@@ -2120,7 +2206,7 @@ export default function BTCChart() {
                     reset();
                     retryCurrentError();
                   }}
-                  class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
+                  class="px-3.5 py-1.5 text-xs font-semibold bg-[#4f46e5] border border-[#6366f1] hover:bg-[#5558e6] text-white rounded-[6px] transition-colors cursor-pointer"
                 >
                   Retry
                 </button>
@@ -2128,9 +2214,9 @@ export default function BTCChart() {
             )}
           >
             <Show when={historyLoading() && historyState() === null}>
-              <div class="absolute inset-0 z-20 flex items-center justify-center bg-[var(--color-surface)]/85 backdrop-blur-xs">
-                <div class="flex items-center gap-2.5 text-[11px] font-mono text-slate-400 uppercase tracking-wider">
-                  <span class="w-4 h-4 rounded-full border-2 border-white/10 border-t-indigo-400 animate-spin" />
+              <div class="absolute inset-0 z-20 flex items-center justify-center bg-[#0e1017]/90">
+                <div class="flex items-center gap-2.5 text-[12px] font-mono text-[#94a3b8] uppercase tracking-wider">
+                  <span class="w-4 h-4 rounded-full border-2 border-[#2b3042] border-t-[#6366f1] animate-spin" />
                   <span>Loading market</span>
                 </div>
               </div>
@@ -2143,15 +2229,15 @@ export default function BTCChart() {
               <div
                 role="alert"
                 data-testid="chart-history-error"
-                class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[var(--color-surface)]/92 backdrop-blur-xs"
+                class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0e1017]/95"
               >
-                <div class="badge-directive text-rose-300 border-rose-500/40 px-4 py-2.5 bg-rose-500/[0.08]">
+                <div class="badge-directive text-[#f13d5e] border-[#f13d5e]/40 px-4 py-2.5">
                   {message()}
                 </div>
                 <button
                   type="button"
                   onClick={retryCurrentError}
-                  class="px-3.5 py-1.5 text-xs font-semibold bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-white rounded-lg transition-colors"
+                  class="px-3.5 py-1.5 text-xs font-semibold bg-[#4f46e5] border border-[#6366f1] hover:bg-[#5558e6] text-white rounded-[6px] transition-colors cursor-pointer"
                 >
                   Retry
                 </button>
@@ -2159,94 +2245,85 @@ export default function BTCChart() {
             )}
           </Show>
 
-          {/* Legend Overlay */}
-          <div class="absolute top-2 left-2.5 z-30 pointer-events-none flex flex-col gap-1 select-none overflow-hidden max-w-[calc(100%-24px)]">
+          {/* Calm Translucent Legend Overlay */}
+          <div class="absolute top-2 left-2 z-30 pointer-events-none flex flex-col gap-1 select-none overflow-hidden max-w-[calc(100%-60px)] sm:top-3 sm:left-3 sm:gap-1.5 sm:max-w-[calc(100%-24px)]">
             <Show when={legendData()}>
               {(t) => {
                 const summary = () => getLegendSummary(t());
                 return (
                   <>
-                    <div class="text-[10px] font-semibold leading-relaxed tabular-nums sm:hidden">
-                      <div class="text-slate-300">
-                        {activeAsset().symbol}/USDC · Hyperliquid ·{" "}
-                        {interval().toUpperCase()}
-                      </div>
-                      <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
-                        <span class={summary().color}>
-                          {summary().closePriceStr}
-                        </span>
-                        <span class={summary().color}>
-                          {summary().changeStr}
-                        </span>
-                        <span class={summary().color}>
-                          ({summary().changePctStr})
-                        </span>
-                        <Show when={indicators().volume}>
-                          <span class="text-slate-500">Vol</span>
-                          <span class={summary().color}>{t().volume}</span>
-                        </Show>
-                      </div>
+                    {/* Mobile compact legend */}
+                    <div class="bg-[#171a24]/90 border border-[#1c1f2b] rounded-[6px] px-2 py-0.5 w-fit flex items-center gap-2 text-[11px] font-mono tabular-nums sm:hidden">
+                      <span class="text-[#f1f5f9] font-medium">
+                        {activeAsset().symbol}/USDC · {interval().toUpperCase()}
+                      </span>
+                      <span class={summary().color}>
+                        {formatAxisPrice(t().closeRaw ?? 0, true)} (
+                        {summary().changePctStr})
+                      </span>
                     </div>
 
-                    <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit hidden flex-wrap items-center gap-x-2 text-[11px] leading-tight font-semibold whitespace-nowrap tabular-nums backdrop-blur-xs sm:flex">
-                      <span class="text-slate-200">
+                    {/* Desktop OHLC legend */}
+                    <div class="bg-[#171a24]/90 border border-[#1c1f2b] rounded-[6px] px-2.5 py-1 w-fit hidden flex-wrap items-center gap-x-3 text-[12px] leading-4 whitespace-nowrap tabular-nums sm:flex">
+                      <span class="text-[#f1f5f9] font-medium">
                         {activeAsset().symbol}/USDC · {interval().toUpperCase()}{" "}
                         · Hyperliquid
                       </span>
-                      <div class="flex items-center gap-1.5 ml-1 font-mono text-[10px]">
-                        <span class="text-slate-500 font-medium">O</span>
-                        <span class={t().changeColor}>{t().open}</span>
-                        <span class="text-slate-500 font-medium ml-1">H</span>
-                        <span class={t().changeColor}>{t().high}</span>
-                        <span class="text-slate-500 font-medium ml-1">L</span>
-                        <span class={t().changeColor}>{t().low}</span>
-                        <span class="text-slate-500 font-medium ml-1">C</span>
-                        <span class={summary().color}>
-                          {summary().closePriceStr}
+                      <div class="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                        <span class="text-[#94a3b8]">
+                          O <span class={t().changeColor}>{t().open}</span>
                         </span>
-                        <span class={[summary().color, "ml-1"]}>
-                          {summary().changeStr}
+                        <span class="text-[#94a3b8]">
+                          H <span class={t().changeColor}>{t().high}</span>
+                        </span>
+                        <span class="text-[#94a3b8]">
+                          L <span class={t().changeColor}>{t().low}</span>
+                        </span>
+                        <span class="text-[#94a3b8]">
+                          C{" "}
+                          <span class={summary().color}>
+                            {summary().closePriceStr}
+                          </span>
                         </span>
                         <span class={summary().color}>
-                          ({summary().changePctStr})
+                          {summary().changeStr} ({summary().changePctStr})
                         </span>
                         <Show when={indicators().volume}>
-                          <span class="text-slate-500 font-medium ml-1.5">
-                            Vol
+                          <span class="text-[#94a3b8]">
+                            Vol <span class="text-[#f1f5f9]">{t().volume}</span>
                           </span>
-                          <span class={summary().color}>{t().volume}</span>
                         </Show>
                       </div>
                     </div>
 
                     <Show when={indicators().srChannel}>
-                      <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
-                        <span class="text-sky-300">SR Channel</span>
-                        <span class="flex items-center gap-1.5 text-slate-300">
-                          <span class="h-2.5 w-2.5 rounded-[3px] border border-[#f13d5e]/60 bg-[#f13d5e]/20" />
-                          Resistance
+                      <div class="bg-[#171a24]/90 border border-[#1c1f2b] rounded-[6px] px-2 py-0.5 w-fit flex items-center gap-2 font-mono text-[10px] leading-none tabular-nums sm:px-2.5 sm:gap-2.5 sm:text-[11px]">
+                        <span class="text-[#f1f5f9] font-semibold">SR</span>
+                        <span class="inline-flex items-center gap-1 text-[#94a3b8]">
+                          <span class="w-2 h-2 rounded-[2px] border border-[#f13d5e] bg-[#f13d5e]/20" />
+                          Res
                         </span>
-                        <span class="flex items-center gap-1.5 text-slate-300">
-                          <span class="h-2.5 w-2.5 rounded-[3px] border border-[#00d68f]/60 bg-[#00d68f]/20" />
-                          Support
+                        <span class="inline-flex items-center gap-1 text-[#94a3b8]">
+                          <span class="w-2 h-2 rounded-[2px] border border-[#00d68f] bg-[#00d68f]/20" />
+                          Sup
                         </span>
-                        <span class="flex items-center gap-1.5 text-slate-300">
-                          <span class="h-2.5 w-2.5 rounded-[3px] border border-slate-400/55 bg-slate-400/18" />
-                          Inside
+                        <span class="hidden sm:inline-flex items-center gap-1 text-[#94a3b8]">
+                          <span class="w-2 h-2 rounded-[2px] border border-[#64748b] bg-[#64748b]/20" />
+                          In
                         </span>
                       </div>
                     </Show>
 
                     <Show when={indicators().rsi && rsiLegendValue() !== null}>
-                      <div class="bg-[var(--color-bg)]/65 border border-white/[0.06] px-2 py-1 rounded-md w-fit flex items-center gap-2 text-[10px] leading-none font-semibold tabular-nums backdrop-blur-xs">
-                        <span class="text-violet-300">
+                      <div class="bg-[#171a24]/90 border border-[#1c1f2b] rounded-[6px] px-2 py-0.5 w-fit flex items-center gap-1.5 font-mono text-[10px] leading-none tabular-nums sm:px-2.5 sm:gap-2 sm:text-[11px]">
+                        <span class="text-[#94a3b8]">
                           RSI({DEFAULT_RSI_PERIOD})
                         </span>
                         <span
                           data-testid="rsi-legend-value"
-                          class="font-mono text-slate-100"
+                          class="text-[#c7d2fe] font-medium"
                         >
-                          {(rsiLegendValue() ?? 0).toFixed(2)}
+                          {(rsiLegendValue() ?? 0).toFixed(1)}
                         </span>
                       </div>
                     </Show>
@@ -2258,12 +2335,41 @@ export default function BTCChart() {
         </div>
       </div>
 
+      {/* Mobile docked drawing toolbar strip */}
+      <DrawingToolbar
+        variant="strip"
+        activeTool={drawingCtrl.activeTool()}
+        onSelectTool={drawingCtrl.selectTool}
+        magnetMode={drawingCtrl.magnetMode()}
+        onCycleMagnet={drawingCtrl.cycleMagnetMode}
+        drawingsVisible={drawingCtrl.drawingsVisible()}
+        onToggleVisible={drawingCtrl.toggleVisible}
+        canUndo={drawingCtrl.undoCount() > 0}
+        onUndo={drawingCtrl.undo}
+        drawingCount={drawingCtrl.drawings().length}
+        onClearAll={drawingCtrl.clearAllForSymbol}
+      />
+
+      {/* Mobile docked selected-drawing style strip */}
+      <Show when={drawingCtrl.selectedDrawing()}>
+        {(drawing) => (
+          <DrawingStyleBar
+            variant="docked"
+            drawing={drawing()}
+            onUpdateStyle={drawingCtrl.updateSelectedStyle}
+            onToggleLock={drawingCtrl.toggleSelectedLock}
+            onDelete={drawingCtrl.deleteSelected}
+            onClose={drawingCtrl.clearSelection}
+          />
+        )}
+      </Show>
+
       <Show when={favoriteToast()}>
         {(message) => (
           <div
             role="alert"
             data-testid="favorite-save-error"
-            class="toast-enter fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-lg border border-rose-500/40 bg-[#1a1014]/95 px-3.5 py-2 text-[11px] font-mono text-rose-100 shadow-2xl backdrop-blur-md"
+            class="toast-enter fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-[8px] border border-[#f13d5e]/50 bg-[#171a24] px-3.5 py-2 text-[12px] font-mono text-[#f1f5f9] shadow-2xl"
           >
             {message()}
           </div>
@@ -2275,7 +2381,7 @@ export default function BTCChart() {
           <div
             role="alert"
             data-testid="drawing-save-error"
-            class="toast-enter fixed bottom-16 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-lg border border-amber-500/40 bg-[#1b1710]/95 px-3.5 py-2 text-[11px] font-mono text-amber-100 shadow-2xl backdrop-blur-md"
+            class="toast-enter fixed bottom-16 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] rounded-[8px] border border-[#f59e0b]/50 bg-[#171a24] px-3.5 py-2 text-[12px] font-mono text-[#f1f5f9] shadow-2xl"
           >
             {message()}
           </div>
