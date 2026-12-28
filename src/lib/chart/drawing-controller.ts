@@ -1,883 +1,1047 @@
 import type {
-  IChartApi,
-  IPaneApi,
-  ISeriesApi,
-  SeriesType,
-  Time,
+	IChartApi,
+	IPaneApi,
+	ISeriesApi,
+	SeriesType,
+	Time,
 } from "lightweight-charts";
 import { createEffect, createMemo, createSignal, untrack } from "solid-js";
 import {
-  coordToTime,
-  DEFAULT_DRAWING_STYLE,
-  hitTestDrawings,
-  logicalToTime,
-  resolveMagnetSnap,
-  timeToCoord,
-  timeToLogical,
+	coordToTime,
+	DEFAULT_DRAWING_STYLE,
+	hitTestDrawings,
+	logicalToTime,
+	resolveMagnetSnap,
+	timeToCoord,
+	timeToLogical,
 } from "../drawings/geometry";
 import { DrawingsPrimitive } from "../indicators/drawings-primitive";
 import type {
-  ChartDrawing,
-  DrawingPoint,
-  DrawingTool,
-  DrawingType,
-  Interval,
-  MagnetMode,
-  RulerMeasurement,
+	ChartDrawing,
+	DrawingPoint,
+	DrawingTool,
+	DrawingType,
+	Interval,
+	MagnetMode,
+	RulerMeasurement,
 } from "../types";
 import {
-  type BTCData,
-  getIntervalSeconds,
-  isAbortError,
+	type BTCData,
+	getIntervalSeconds,
+	isAbortError,
 } from "./history-client";
 
 const UNDO_STACK_MAX = 30;
 const drawingsCache = new Map<string, ChartDrawing[]>();
+// Serialize server writes per symbol so rapid edits/deletes/undos never land out of order.
+const writeQueues = new Map<string, Promise<void>>();
+
+const cloneDrawing = (d: ChartDrawing): ChartDrawing => ({
+	...d,
+	points: d.points.map((p) => ({ ...p })),
+	style: { ...d.style },
+});
 
 const cloneDrawings = (list: readonly ChartDrawing[]): ChartDrawing[] =>
-  list.map((d) => ({
-    ...d,
-    points: d.points.map((p) => ({ ...p })),
-    style: { ...d.style },
-  }));
+	list.map(cloneDrawing);
 
 const NEXT_MAGNET_MODE: Record<MagnetMode, MagnetMode> = {
-  off: "weak",
-  weak: "strong",
-  strong: "off",
+	off: "weak",
+	weak: "strong",
+	strong: "off",
+};
+
+const enqueueWrite = (symbol: string, task: () => Promise<void>) => {
+	const prev = writeQueues.get(symbol) ?? Promise.resolve();
+	const next = prev.then(task, task).finally(() => {
+		if (writeQueues.get(symbol) === next) {
+			writeQueues.delete(symbol);
+		}
+	});
+	writeQueues.set(symbol, next);
 };
 
 export interface DrawingControllerOptions {
-  getSymbol: () => string;
-  getInterval: () => Interval;
-  getChartReady: () => boolean;
-  getCandles: () => readonly BTCData[];
-  onToast: (message: string) => void;
+	getSymbol: () => string;
+	getInterval: () => Interval;
+	getChartReady: () => boolean;
+	getCandles: () => readonly BTCData[];
+	onToast: (message: string) => void;
 }
 
 export function createDrawingController(options: DrawingControllerOptions) {
-  const [activeTool, setActiveTool] = createSignal<DrawingTool>("select");
-  const [magnetMode, setMagnetMode] = createSignal<MagnetMode>("weak");
-  const [drawingsVisible, setDrawingsVisible] = createSignal(true);
-  const [drawings, setDrawings] = createSignal<ChartDrawing[]>([]);
-  const [selectedDrawingId, setSelectedDrawingId] = createSignal<string | null>(
-    null,
-  );
-  const [undoCount, setUndoCount] = createSignal(0);
+	const [activeTool, setActiveTool] = createSignal<DrawingTool>("select");
+	const [magnetMode, setMagnetMode] = createSignal<MagnetMode>("weak");
+	const [drawingsVisible, setDrawingsVisible] = createSignal(true);
+	const [drawings, setDrawings] = createSignal<ChartDrawing[]>([]);
+	const [selectedDrawingId, setSelectedDrawingId] = createSignal<string | null>(
+		null,
+	);
+	const [undoCount, setUndoCount] = createSignal(0);
 
-  const primitive = new DrawingsPrimitive();
-  primitive.setVisible(true);
+	const primitive = new DrawingsPrimitive();
+	primitive.setVisible(true);
 
-  let chart: IChartApi | undefined;
-  let candlestickSeries: ISeriesApi<"Candlestick"> | undefined;
-  let rsiPane: IPaneApi<Time> | undefined;
-  let rsiSeries: ISeriesApi<"Line"> | undefined;
-  let container: HTMLDivElement | undefined;
+	let chart: IChartApi | undefined;
+	let candlestickSeries: ISeriesApi<"Candlestick"> | undefined;
+	let rsiPane: IPaneApi<Time> | undefined;
+	let rsiSeries: ISeriesApi<"Line"> | undefined;
+	let container: HTMLDivElement | undefined;
 
-  let fetchAbort: AbortController | undefined;
-  let fetchSeq = 0;
-  let draftDrawing: ChartDrawing | null = null;
-  let rulerState: RulerMeasurement | null = null;
-  let hoveredDrawingId: string | null = null;
-  let undoStack: ChartDrawing[][] = [];
+	let fetchAbort: AbortController | undefined;
+	let fetchSeq = 0;
+	let draftDrawing: ChartDrawing | null = null;
+	let rulerState: RulerMeasurement | null = null;
+	let hoveredDrawingId: string | null = null;
+	let undoStack: ChartDrawing[][] = [];
+	let lastSnapPreviewKey: string | null = null;
 
-  let dragState:
-    | {
-        drawingId: string;
-        pointerId: number;
-        kind: "handle" | "body";
-        handleIndex: number;
-        startX: number;
-        startY: number;
-        startLogical: number | null;
-        startPrice: number;
-        origPoints: DrawingPoint[];
-        preSnapshot: ChartDrawing[];
-        moved: boolean;
-      }
-    | undefined;
+	// Monotonic versions prevent stale rollback failures from overwriting newer local edits.
+	const drawingVersions = new Map<string, number>();
+	const symbolOpVersions = new Map<string, number>();
 
-  const selectedDrawing = createMemo(() => {
-    const id = selectedDrawingId();
-    if (!id) return null;
-    return drawings().find((d) => d.id === id) ?? null;
-  });
+	const bumpDrawingVersion = (id: string): number => {
+		const next = (drawingVersions.get(id) ?? 0) + 1;
+		drawingVersions.set(id, next);
+		return next;
+	};
 
-  const pushUndoSnapshot = (snapshot: readonly ChartDrawing[]) => {
-    undoStack.push(cloneDrawings(snapshot));
-    if (undoStack.length > UNDO_STACK_MAX) undoStack.shift();
-    setUndoCount(undoStack.length);
-  };
+	const bumpSymbolVersion = (symbol: string): number => {
+		const next = (symbolOpVersions.get(symbol) ?? 0) + 1;
+		symbolOpVersions.set(symbol, next);
+		return next;
+	};
 
-  const applyLocal = (symbol: string, next: ChartDrawing[]) => {
-    const cloned = cloneDrawings(next);
-    drawingsCache.set(symbol, cloned);
-    setDrawings(cloned);
-    primitive.setDrawings(cloned);
-  };
+	const setSnapPreviewDedup = (point: DrawingPoint | null) => {
+		const key = point ? `${point.time}:${point.price}` : null;
+		if (key === lastSnapPreviewKey) return;
+		lastSnapPreviewKey = key;
+		primitive.setSnapPreview(point);
+	};
 
-  const syncContext = () => {
-    primitive.setContext(
-      options.getCandles(),
-      getIntervalSeconds(untrack(() => options.getInterval())),
-    );
-    primitive.refresh();
-  };
+	let dragState:
+		| {
+				drawingId: string;
+				symbol: string;
+				pointerId: number;
+				kind: "handle" | "body";
+				handleIndex: number;
+				startX: number;
+				startY: number;
+				startLogical: number | null;
+				startPrice: number;
+				origPoints: DrawingPoint[];
+				preSnapshot: ChartDrawing[];
+				moved: boolean;
+		  }
+		| undefined;
 
-  const getPlotBounds = () => {
-    if (!chart || !container) return { width: 0, height: 0 };
-    const priceScaleWidth = Math.max(
-      chart.priceScale("right").width(),
-      rsiPane?.visible() ? (rsiSeries?.priceScale().width() ?? 0) : 0,
-    );
-    const width = Math.max(0, container.clientWidth - priceScaleWidth);
-    const mainPane = chart.panes()[0];
-    const height = mainPane
-      ? mainPane.getHeight()
-      : Math.max(0, container.clientHeight - chart.timeScale().height());
-    return { width, height };
-  };
+	const selectedDrawing = createMemo(() => {
+		const id = selectedDrawingId();
+		if (!id) return null;
+		return drawings().find((d) => d.id === id) ?? null;
+	});
 
-  const projectPoint = (point: DrawingPoint) => {
-    if (!chart || !candlestickSeries) return null;
-    const x = timeToCoord(
-      point.time,
-      options.getCandles(),
-      chart.timeScale(),
-      getIntervalSeconds(untrack(() => options.getInterval())),
-    );
-    const y = candlestickSeries.priceToCoordinate(point.price);
-    if (
-      x === null ||
-      y === null ||
-      !Number.isFinite(x) ||
-      !Number.isFinite(y)
-    ) {
-      return null;
-    }
-    return { x, y: Number(y) };
-  };
+	const pushUndoSnapshot = (snapshot: readonly ChartDrawing[]) => {
+		undoStack.push(cloneDrawings(snapshot));
+		if (undoStack.length > UNDO_STACK_MAX) undoStack.shift();
+		setUndoCount(undoStack.length);
+	};
 
-  const pointerToAnchor = (
-    x: number,
-    y: number,
-    bypassMagnet: boolean,
-  ): { point: DrawingPoint; snapped: boolean } | null => {
-    const candles = options.getCandles();
-    if (!chart || !candlestickSeries || candles.length === 0) return null;
-    const ivSec = getIntervalSeconds(untrack(() => options.getInterval()));
-    const time = coordToTime(x, candles, chart.timeScale(), ivSec);
-    const rawPrice = candlestickSeries.coordinateToPrice(y);
-    if (time === null || rawPrice === null || !Number.isFinite(rawPrice)) {
-      return null;
-    }
-    const mode: MagnetMode = bypassMagnet ? "off" : untrack(() => magnetMode());
-    const snap = resolveMagnetSnap({
-      rawPrice: Number(rawPrice),
-      pointerY: y,
-      time,
-      candles,
-      series: candlestickSeries as unknown as ISeriesApi<SeriesType, Time>,
-      mode,
-    });
-    return {
-      point: { time, price: snap.price },
-      snapped: snap.snapped,
-    };
-  };
+	const applyLocal = (symbol: string, next: ChartDrawing[]) => {
+		const cloned = cloneDrawings(next);
+		drawingsCache.set(symbol, cloned);
+		if (untrack(() => options.getSymbol()) === symbol) {
+			setDrawings(cloned);
+			primitive.setDrawings(cloned);
+		}
+	};
 
-  const persistCreate = async (
-    drawing: ChartDrawing,
-    rollback: ChartDrawing[],
-  ) => {
-    try {
-      const res = await fetch("/api/drawings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(drawing),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    } catch (err) {
-      console.error("Failed to save drawing:", err);
-      if (untrack(() => options.getSymbol()) === drawing.symbol) {
-        applyLocal(drawing.symbol, rollback);
-        setSelectedDrawingId(null);
-      }
-      options.onToast("Could not save drawing. Please retry.");
-    }
-  };
+	const mutateSymbolList = (
+		symbol: string,
+		updater: (current: ChartDrawing[]) => ChartDrawing[],
+	) => {
+		const current =
+			untrack(() => options.getSymbol()) === symbol
+				? untrack(() => drawings())
+				: (drawingsCache.get(symbol) ?? []);
+		const next = updater(cloneDrawings(current));
+		applyLocal(symbol, next);
+	};
 
-  const persistUpdate = async (
-    drawing: ChartDrawing,
-    patch: Partial<Pick<ChartDrawing, "points" | "style" | "locked">>,
-    rollback: ChartDrawing[],
-  ) => {
-    try {
-      const res = await fetch("/api/drawings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: drawing.id, ...patch }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    } catch (err) {
-      console.error("Failed to update drawing:", err);
-      if (untrack(() => options.getSymbol()) === drawing.symbol) {
-        applyLocal(drawing.symbol, rollback);
-      }
-      options.onToast("Could not update drawing. Reverted.");
-    }
-  };
+	const restoreScrollOptions = () => {
+		if (!chart) return;
+		chart.applyOptions({
+			handleScroll: {
+				pressedMouseMove: true,
+				horzTouchDrag: true,
+				vertTouchDrag: false,
+			},
+		});
+	};
 
-  const persistDelete = async (
-    symbol: string,
-    id: string,
-    rollback: ChartDrawing[],
-  ) => {
-    try {
-      const res = await fetch(`/api/drawings?id=${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    } catch (err) {
-      console.error("Failed to delete drawing:", err);
-      if (untrack(() => options.getSymbol()) === symbol) {
-        applyLocal(symbol, rollback);
-      }
-      options.onToast("Could not delete drawing. Restored.");
-    }
-  };
+	const finishDrag = (pointerId: number, cancelled: boolean) => {
+		if (!dragState || dragState.pointerId !== pointerId) return;
+		const finished = dragState;
+		dragState = undefined;
+		setSnapPreviewDedup(null);
+		restoreScrollOptions();
+		try {
+			container?.releasePointerCapture(finished.pointerId);
+		} catch {
+			// already released
+		}
 
-  const persistReplace = async (
-    symbol: string,
-    next: ChartDrawing[],
-    rollback: ChartDrawing[],
-  ) => {
-    try {
-      const res = await fetch("/api/drawings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ replaceSymbol: symbol, drawings: next }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    } catch (err) {
-      console.error("Failed to restore drawings:", err);
-      if (untrack(() => options.getSymbol()) === symbol) {
-        applyLocal(symbol, rollback);
-      }
-      options.onToast("Could not sync drawings with server.");
-    }
-  };
+		if (!finished.moved) return;
 
-  const createAndSave = (type: DrawingType, points: DrawingPoint[]) => {
-    const symbol = untrack(() => options.getSymbol());
-    const prev = untrack(() => drawings());
-    pushUndoSnapshot(prev);
-    const created: ChartDrawing = {
-      id: crypto.randomUUID(),
-      symbol,
-      type,
-      points: points.map((p) => ({ ...p })),
-      style: { ...DEFAULT_DRAWING_STYLE },
-      locked: false,
-    };
-    applyLocal(symbol, [...prev, created]);
-    setSelectedDrawingId(created.id);
-    primitive.setSnapPreview(null);
-    setActiveTool("select");
-    void persistCreate(created, prev);
-  };
+		if (cancelled) {
+			// Revert uncommitted drag geometry without polluting undo stack or server.
+			mutateSymbolList(finished.symbol, (list) => {
+				const idx = list.findIndex((d) => d.id === finished.drawingId);
+				if (idx < 0) return list;
+				list[idx] = {
+					...list[idx],
+					points: finished.origPoints.map((p) => ({ ...p })),
+				};
+				return list;
+			});
+			return;
+		}
 
-  const deleteSelected = () => {
-    const id = untrack(() => selectedDrawingId());
-    if (!id) return;
-    const prev = untrack(() => drawings());
-    const target = prev.find((d) => d.id === id);
-    if (!target) return;
-    if (target.locked) {
-      options.onToast("Drawing is locked. Unlock before deleting.");
-      return;
-    }
-    const symbol = untrack(() => options.getSymbol());
-    pushUndoSnapshot(prev);
-    applyLocal(
-      symbol,
-      prev.filter((d) => d.id !== id),
-    );
-    setSelectedDrawingId(null);
-    void persistDelete(symbol, id, prev);
-  };
+		const currentList =
+			untrack(() => options.getSymbol()) === finished.symbol
+				? untrack(() => drawings())
+				: (drawingsCache.get(finished.symbol) ?? []);
+		const updated = currentList.find((d) => d.id === finished.drawingId);
+		if (!updated) return;
 
-  const updateSelectedStyle = (patch: Partial<ChartDrawing["style"]>) => {
-    const id = untrack(() => selectedDrawingId());
-    if (!id) return;
-    const prev = untrack(() => drawings());
-    const idx = prev.findIndex((d) => d.id === id);
-    if (idx < 0) return;
-    const symbol = untrack(() => options.getSymbol());
-    const updated: ChartDrawing = {
-      ...prev[idx],
-      style: { ...prev[idx].style, ...patch },
-    };
-    pushUndoSnapshot(prev);
-    const next = [...prev];
-    next[idx] = updated;
-    applyLocal(symbol, next);
-    void persistUpdate(updated, { style: updated.style }, prev);
-  };
+		const prevDrawing = finished.preSnapshot.find(
+			(d) => d.id === finished.drawingId,
+		);
+		pushUndoSnapshot(finished.preSnapshot);
+		drawingsCache.set(finished.symbol, cloneDrawings(currentList));
+		if (prevDrawing) {
+			const expectedVersion = bumpDrawingVersion(updated.id);
+			bumpSymbolVersion(finished.symbol);
+			persistUpdate(
+				cloneDrawing(updated),
+				{ points: updated.points.map((p) => ({ ...p })) },
+				cloneDrawing(prevDrawing),
+				expectedVersion,
+			);
+		}
+	};
 
-  const toggleSelectedLock = () => {
-    const id = untrack(() => selectedDrawingId());
-    if (!id) return;
-    const prev = untrack(() => drawings());
-    const idx = prev.findIndex((d) => d.id === id);
-    if (idx < 0) return;
-    const symbol = untrack(() => options.getSymbol());
-    const updated: ChartDrawing = {
-      ...prev[idx],
-      locked: !prev[idx].locked,
-    };
-    pushUndoSnapshot(prev);
-    const next = [...prev];
-    next[idx] = updated;
-    applyLocal(symbol, next);
-    void persistUpdate(updated, { locked: updated.locked }, prev);
-  };
+	const syncContext = () => {
+		primitive.setContext(
+			options.getCandles(),
+			getIntervalSeconds(untrack(() => options.getInterval())),
+		);
+		primitive.refresh();
+	};
 
-  const clearAllForSymbol = () => {
-    const prev = untrack(() => drawings());
-    if (prev.length === 0) return;
-    const symbol = untrack(() => options.getSymbol());
-    pushUndoSnapshot(prev);
-    applyLocal(symbol, []);
-    setSelectedDrawingId(null);
-    void (async () => {
-      try {
-        const res = await fetch(
-          `/api/drawings?symbol=${encodeURIComponent(symbol)}&all=1`,
-          { method: "DELETE" },
-        );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      } catch (err) {
-        console.error("Failed to clear drawings:", err);
-        if (untrack(() => options.getSymbol()) === symbol) {
-          applyLocal(symbol, prev);
-        }
-        options.onToast("Could not clear drawings. Restored.");
-      }
-    })();
-  };
+	const getPlotBounds = () => {
+		if (!chart || !container) return { width: 0, height: 0 };
+		const priceScaleWidth = Math.max(
+			chart.priceScale("right").width(),
+			rsiPane?.visible() ? (rsiSeries?.priceScale().width() ?? 0) : 0,
+		);
+		const width = Math.max(0, container.clientWidth - priceScaleWidth);
+		const mainPane = chart.panes()[0];
+		const height = mainPane
+			? mainPane.getHeight()
+			: Math.max(0, container.clientHeight - chart.timeScale().height());
+		return { width, height };
+	};
 
-  const undo = () => {
-    const prevSnapshot = undoStack.pop();
-    setUndoCount(undoStack.length);
-    if (!prevSnapshot) return;
-    const symbol = untrack(() => options.getSymbol());
-    const current = untrack(() => drawings());
-    applyLocal(symbol, prevSnapshot);
-    const sel = untrack(() => selectedDrawingId());
-    if (sel && !prevSnapshot.some((d) => d.id === sel)) {
-      setSelectedDrawingId(null);
-    }
-    void persistReplace(symbol, prevSnapshot, current);
-  };
+	const projectPoint = (point: DrawingPoint) => {
+		if (!chart || !candlestickSeries) return null;
+		const x = timeToCoord(
+			point.time,
+			options.getCandles(),
+			chart.timeScale(),
+			getIntervalSeconds(untrack(() => options.getInterval())),
+		);
+		const y = candlestickSeries.priceToCoordinate(point.price);
+		if (
+			x === null ||
+			y === null ||
+			!Number.isFinite(x) ||
+			!Number.isFinite(y)
+		) {
+			return null;
+		}
+		return { x, y: Number(y) };
+	};
 
-  const selectTool = (tool: DrawingTool) => {
-    draftDrawing = null;
-    primitive.setDraft(null);
-    primitive.setSnapPreview(null);
-    if (tool !== "ruler") {
-      rulerState = null;
-      primitive.setRuler(null);
-    }
-    if (tool !== "select") {
-      setSelectedDrawingId(null);
-    }
-    setActiveTool(tool);
-  };
+	const pointerToAnchor = (
+		x: number,
+		y: number,
+		bypassMagnet: boolean,
+	): { point: DrawingPoint; snapped: boolean } | null => {
+		const candles = options.getCandles();
+		if (!chart || !candlestickSeries || candles.length === 0) return null;
+		const ivSec = getIntervalSeconds(untrack(() => options.getInterval()));
+		const time = coordToTime(x, candles, chart.timeScale(), ivSec);
+		const rawPrice = candlestickSeries.coordinateToPrice(y);
+		if (time === null || rawPrice === null || !Number.isFinite(rawPrice)) {
+			return null;
+		}
+		const mode: MagnetMode = bypassMagnet ? "off" : untrack(() => magnetMode());
+		const snap = resolveMagnetSnap({
+			rawPrice: Number(rawPrice),
+			pointerY: y,
+			time,
+			candles,
+			series: candlestickSeries as unknown as ISeriesApi<SeriesType, Time>,
+			mode,
+		});
+		return {
+			point: { time, price: snap.price },
+			snapped: snap.snapped,
+		};
+	};
 
-  const cycleMagnetMode = () => {
-    setMagnetMode((current) => NEXT_MAGNET_MODE[current]);
-    primitive.setSnapPreview(null);
-  };
+	const persistCreate = (drawing: ChartDrawing, expectedVersion: number) => {
+		enqueueWrite(drawing.symbol, async () => {
+			try {
+				const res = await fetch("/api/drawings", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(drawing),
+				});
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			} catch (err) {
+				console.error("Failed to save drawing:", err);
+				if (drawingVersions.get(drawing.id) === expectedVersion) {
+					mutateSymbolList(drawing.symbol, (list) =>
+						list.filter((d) => d.id !== drawing.id),
+					);
+					if (untrack(() => selectedDrawingId()) === drawing.id) {
+						setSelectedDrawingId(null);
+					}
+				}
+				options.onToast("Could not save drawing. Please retry.");
+			}
+		});
+	};
 
-  const toggleVisible = () => {
-    setDrawingsVisible((v) => !v);
-  };
+	const persistUpdate = (
+		drawing: ChartDrawing,
+		patch: Partial<Pick<ChartDrawing, "points" | "style" | "locked">>,
+		previousDrawing: ChartDrawing,
+		expectedVersion: number,
+	) => {
+		enqueueWrite(drawing.symbol, async () => {
+			try {
+				const res = await fetch("/api/drawings", {
+					method: "PUT",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ id: drawing.id, ...patch }),
+				});
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			} catch (err) {
+				console.error("Failed to update drawing:", err);
+				// Only revert this specific drawing if no newer local mutation superseded it.
+				if (drawingVersions.get(drawing.id) === expectedVersion) {
+					mutateSymbolList(drawing.symbol, (list) => {
+						const idx = list.findIndex((d) => d.id === drawing.id);
+						if (idx < 0) return list;
+						list[idx] = cloneDrawing(previousDrawing);
+						return list;
+					});
+				}
+				options.onToast("Could not update drawing. Reverted.");
+			}
+		});
+	};
 
-  const clearSelection = () => {
-    setSelectedDrawingId(null);
-  };
+	const persistDelete = (
+		symbol: string,
+		removed: ChartDrawing,
+		expectedVersion: number,
+	) => {
+		enqueueWrite(symbol, async () => {
+			try {
+				const res = await fetch(
+					`/api/drawings?id=${encodeURIComponent(removed.id)}`,
+					{ method: "DELETE" },
+				);
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			} catch (err) {
+				console.error("Failed to delete drawing:", err);
+				if (drawingVersions.get(removed.id) === expectedVersion) {
+					mutateSymbolList(symbol, (list) => {
+						if (list.some((d) => d.id === removed.id)) return list;
+						return [...list, cloneDrawing(removed)];
+					});
+				}
+				options.onToast("Could not delete drawing. Restored.");
+			}
+		});
+	};
 
-  // Load drawings when active symbol changes (shared across all intervals)
-  createEffect(
-    () => ({ symbol: options.getSymbol(), ready: options.getChartReady() }),
-    ({ symbol, ready }) => {
-      if (!ready) return;
-      fetchAbort?.abort();
-      const controller = new AbortController();
-      fetchAbort = controller;
-      const seq = ++fetchSeq;
+	const persistReplace = (
+		symbol: string,
+		next: ChartDrawing[],
+		rollback: ChartDrawing[],
+		expectedSymbolVersion: number,
+	) => {
+		enqueueWrite(symbol, async () => {
+			try {
+				const res = await fetch("/api/drawings", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ replaceSymbol: symbol, drawings: next }),
+				});
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			} catch (err) {
+				console.error("Failed to restore drawings:", err);
+				if (symbolOpVersions.get(symbol) === expectedSymbolVersion) {
+					applyLocal(symbol, rollback);
+				}
+				options.onToast("Could not sync drawings with server.");
+			}
+		});
+	};
 
-      undoStack = [];
-      setUndoCount(0);
-      draftDrawing = null;
-      rulerState = null;
-      hoveredDrawingId = null;
-      setSelectedDrawingId(null);
-      primitive.setDraft(null);
-      primitive.setRuler(null);
-      primitive.setSnapPreview(null);
+	const createAndSave = (type: DrawingType, points: DrawingPoint[]) => {
+		const symbol = untrack(() => options.getSymbol());
+		const prev = untrack(() => drawings());
+		pushUndoSnapshot(prev);
+		const created: ChartDrawing = {
+			id: crypto.randomUUID(),
+			symbol,
+			type,
+			points: points.map((p) => ({ ...p })),
+			style: { ...DEFAULT_DRAWING_STYLE },
+			locked: false,
+		};
+		const version = bumpDrawingVersion(created.id);
+		bumpSymbolVersion(symbol);
+		applyLocal(symbol, [...prev, created]);
+		setSelectedDrawingId(created.id);
+		setSnapPreviewDedup(null);
+		setActiveTool("select");
+		persistCreate(cloneDrawing(created), version);
+	};
 
-      const cached = drawingsCache.get(symbol);
-      if (cached) {
-        setDrawings(cloneDrawings(cached));
-        primitive.setDrawings(cloneDrawings(cached));
-      } else {
-        setDrawings([]);
-        primitive.setDrawings([]);
-      }
+	const deleteSelected = () => {
+		const id = untrack(() => selectedDrawingId());
+		if (!id) return;
+		const prev = untrack(() => drawings());
+		const target = prev.find((d) => d.id === id);
+		if (!target) return;
+		if (target.locked) {
+			options.onToast("Drawing is locked. Unlock before deleting.");
+			return;
+		}
+		const symbol = untrack(() => options.getSymbol());
+		const version = bumpDrawingVersion(id);
+		bumpSymbolVersion(symbol);
+		pushUndoSnapshot(prev);
+		applyLocal(
+			symbol,
+			prev.filter((d) => d.id !== id),
+		);
+		setSelectedDrawingId(null);
+		persistDelete(symbol, cloneDrawing(target), version);
+	};
 
-      void fetch(`/api/drawings?symbol=${encodeURIComponent(symbol)}`, {
-        signal: controller.signal,
-      })
-        .then(async (res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const payload = (await res.json()) as { drawings?: ChartDrawing[] };
-          if (controller.signal.aborted || seq !== fetchSeq) return;
-          const list = Array.isArray(payload.drawings) ? payload.drawings : [];
-          applyLocal(symbol, list);
-        })
-        .catch((err) => {
-          if (controller.signal.aborted || isAbortError(err)) return;
-          console.error("Failed to fetch drawings:", err);
-        });
+	const updateSelectedStyle = (patch: Partial<ChartDrawing["style"]>) => {
+		const id = untrack(() => selectedDrawingId());
+		if (!id) return;
+		const prev = untrack(() => drawings());
+		const idx = prev.findIndex((d) => d.id === id);
+		if (idx < 0) return;
+		const symbol = untrack(() => options.getSymbol());
+		const previousDrawing = prev[idx];
+		const updated: ChartDrawing = {
+			...previousDrawing,
+			style: { ...previousDrawing.style, ...patch },
+		};
+		const version = bumpDrawingVersion(id);
+		bumpSymbolVersion(symbol);
+		pushUndoSnapshot(prev);
+		const next = [...prev];
+		next[idx] = updated;
+		applyLocal(symbol, next);
+		persistUpdate(
+			cloneDrawing(updated),
+			{ style: { ...updated.style } },
+			cloneDrawing(previousDrawing),
+			version,
+		);
+	};
 
-      return () => {
-        if (fetchAbort === controller) fetchAbort = undefined;
-        controller.abort();
-      };
-    },
-  );
+	const toggleSelectedLock = () => {
+		const id = untrack(() => selectedDrawingId());
+		if (!id) return;
+		const prev = untrack(() => drawings());
+		const idx = prev.findIndex((d) => d.id === id);
+		if (idx < 0) return;
+		const symbol = untrack(() => options.getSymbol());
+		const previousDrawing = prev[idx];
+		const updated: ChartDrawing = {
+			...previousDrawing,
+			locked: !previousDrawing.locked,
+		};
+		const version = bumpDrawingVersion(id);
+		bumpSymbolVersion(symbol);
+		pushUndoSnapshot(prev);
+		const next = [...prev];
+		next[idx] = updated;
+		applyLocal(symbol, next);
+		persistUpdate(
+			cloneDrawing(updated),
+			{ locked: updated.locked },
+			cloneDrawing(previousDrawing),
+			version,
+		);
+	};
 
-  // Sync primitive selection, visibility, and cursor
-  createEffect(
-    () => ({
-      selected: selectedDrawingId(),
-      visible: drawingsVisible(),
-      tool: activeTool(),
-    }),
-    ({ selected, visible, tool }) => {
-      primitive.setSelection(selected, hoveredDrawingId);
-      primitive.setVisible(visible);
-      if (container) {
-        container.style.cursor = tool === "select" ? "" : "crosshair";
-      }
-    },
-  );
+	const clearAllForSymbol = () => {
+		const prev = untrack(() => drawings());
+		if (prev.length === 0) return;
+		const symbol = untrack(() => options.getSymbol());
+		const symbolVersion = bumpSymbolVersion(symbol);
+		for (const d of prev) bumpDrawingVersion(d.id);
+		pushUndoSnapshot(prev);
+		applyLocal(symbol, []);
+		setSelectedDrawingId(null);
+		enqueueWrite(symbol, async () => {
+			try {
+				const res = await fetch(
+					`/api/drawings?symbol=${encodeURIComponent(symbol)}&all=1`,
+					{ method: "DELETE" },
+				);
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			} catch (err) {
+				console.error("Failed to clear drawings:", err);
+				if (symbolOpVersions.get(symbol) === symbolVersion) {
+					applyLocal(symbol, prev);
+				}
+				options.onToast("Could not clear drawings. Restored.");
+			}
+		});
+	};
 
-  const attach = (params: {
-    container: HTMLDivElement;
-    chart: IChartApi;
-    candlestickSeries: ISeriesApi<"Candlestick">;
-    rsiPane?: IPaneApi<Time>;
-    rsiSeries?: ISeriesApi<"Line">;
-  }) => {
-    container = params.container;
-    chart = params.chart;
-    candlestickSeries = params.candlestickSeries;
-    rsiPane = params.rsiPane;
-    rsiSeries = params.rsiSeries;
+	const undo = () => {
+		const prevSnapshot = undoStack.pop();
+		setUndoCount(undoStack.length);
+		if (!prevSnapshot) return;
+		const symbol = untrack(() => options.getSymbol());
+		const current = untrack(() => drawings());
+		const symbolVersion = bumpSymbolVersion(symbol);
+		for (const d of current) bumpDrawingVersion(d.id);
+		for (const d of prevSnapshot) bumpDrawingVersion(d.id);
+		applyLocal(symbol, prevSnapshot);
+		const sel = untrack(() => selectedDrawingId());
+		if (sel && !prevSnapshot.some((d) => d.id === sel)) {
+			setSelectedDrawingId(null);
+		}
+		persistReplace(
+			symbol,
+			cloneDrawings(prevSnapshot),
+			cloneDrawings(current),
+			symbolVersion,
+		);
+	};
 
-    primitive.setVisible(untrack(() => drawingsVisible()));
-    candlestickSeries.attachPrimitive(primitive);
+	const selectTool = (tool: DrawingTool) => {
+		draftDrawing = null;
+		primitive.setDraft(null);
+		setSnapPreviewDedup(null);
+		if (tool !== "ruler") {
+			rulerState = null;
+			primitive.setRuler(null);
+		}
+		if (tool !== "select") {
+			setSelectedDrawingId(null);
+		}
+		setActiveTool(tool);
+	};
 
-    const handlePointerDown = (event: PointerEvent) => {
-      if (!chart || !container || !candlestickSeries) return;
-      if (!event.isPrimary) return;
-      if (event.pointerType === "mouse" && event.button !== 0) return;
+	const cycleMagnetMode = () => {
+		setMagnetMode((current) => NEXT_MAGNET_MODE[current]);
+		setSnapPreviewDedup(null);
+	};
 
-      const rect = container.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
-      const bounds = getPlotBounds();
-      if (x < 0 || x > bounds.width || y < 0 || y > bounds.height) return;
+	const toggleVisible = () => {
+		setDrawingsVisible((v) => !v);
+	};
 
-      const tool = untrack(() => activeTool());
-      const bypassMagnet = event.ctrlKey || event.metaKey;
+	const clearSelection = () => {
+		setSelectedDrawingId(null);
+	};
 
-      if (tool === "ruler") {
-        const res = pointerToAnchor(x, y, bypassMagnet);
-        if (!res) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!rulerState || rulerState.locked) {
-          rulerState = { start: res.point, end: res.point, locked: false };
-        } else {
-          rulerState = { ...rulerState, end: res.point, locked: true };
-          primitive.setSnapPreview(null);
-        }
-        primitive.setRuler(rulerState);
-        return;
-      }
+	// Load drawings when active symbol changes (shared across all intervals)
+	createEffect(
+		() => ({ symbol: options.getSymbol(), ready: options.getChartReady() }),
+		({ symbol, ready }) => {
+			if (!ready) return;
+			if (dragState) {
+				finishDrag(dragState.pointerId, true);
+			}
+			fetchAbort?.abort();
+			const controller = new AbortController();
+			fetchAbort = controller;
+			const seq = ++fetchSeq;
+			const symbolVersionAtStart = symbolOpVersions.get(symbol) ?? 0;
 
-      if (tool === "hline") {
-        const res = pointerToAnchor(x, y, bypassMagnet);
-        if (!res) return;
-        event.preventDefault();
-        event.stopPropagation();
-        createAndSave("hline", [res.point]);
-        return;
-      }
+			undoStack = [];
+			setUndoCount(0);
+			draftDrawing = null;
+			rulerState = null;
+			hoveredDrawingId = null;
+			setSelectedDrawingId(null);
+			primitive.setDraft(null);
+			primitive.setRuler(null);
+			setSnapPreviewDedup(null);
 
-      if (
-        tool === "trend" ||
-        tool === "ray" ||
-        tool === "rect" ||
-        tool === "fib"
-      ) {
-        const res = pointerToAnchor(x, y, bypassMagnet);
-        if (!res) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!draftDrawing) {
-          draftDrawing = {
-            id: "draft",
-            symbol: untrack(() => options.getSymbol()),
-            type: tool,
-            points: [res.point, res.point],
-            style: { ...DEFAULT_DRAWING_STYLE },
-            locked: false,
-          };
-          primitive.setDraft(draftDrawing);
-        } else {
-          const first = draftDrawing.points[0];
-          draftDrawing = null;
-          primitive.setDraft(null);
-          createAndSave(tool, [first, res.point]);
-        }
-        return;
-      }
+			const cached = drawingsCache.get(symbol);
+			if (cached) {
+				setDrawings(cloneDrawings(cached));
+				primitive.setDrawings(cloneDrawings(cached));
+			} else {
+				setDrawings([]);
+				primitive.setDrawings([]);
+			}
 
-      if (untrack(() => drawingsVisible())) {
-        const currentDrawings = untrack(() => drawings());
-        const hit = hitTestDrawings(
-          x,
-          y,
-          currentDrawings,
-          untrack(() => selectedDrawingId()),
-          projectPoint,
-          bounds.width,
-        );
-        if (hit) {
-          event.preventDefault();
-          event.stopPropagation();
-          rulerState = null;
-          primitive.setRuler(null);
-          setSelectedDrawingId(hit.drawing.id);
+			void fetch(`/api/drawings?symbol=${encodeURIComponent(symbol)}`, {
+				signal: controller.signal,
+			})
+				.then(async (res) => {
+					if (!res.ok) throw new Error(`HTTP ${res.status}`);
+					const payload = (await res.json()) as { drawings?: ChartDrawing[] };
+					if (controller.signal.aborted || seq !== fetchSeq) return;
+					// Do not overwrite local optimistic edits made while loading.
+					if ((symbolOpVersions.get(symbol) ?? 0) !== symbolVersionAtStart) {
+						return;
+					}
+					const list = Array.isArray(payload.drawings) ? payload.drawings : [];
+					applyLocal(symbol, list);
+				})
+				.catch((err) => {
+					if (controller.signal.aborted || isAbortError(err)) return;
+					console.error("Failed to fetch drawings:", err);
+				});
 
-          if (!hit.drawing.locked) {
-            const startLogicalRaw = chart.timeScale().coordinateToLogical(x);
-            const startPriceRaw = candlestickSeries.coordinateToPrice(y);
-            if (startPriceRaw !== null && Number.isFinite(startPriceRaw)) {
-              dragState = {
-                drawingId: hit.drawing.id,
-                pointerId: event.pointerId,
-                kind: hit.kind,
-                handleIndex: hit.handleIndex,
-                startX: x,
-                startY: y,
-                startLogical:
-                  startLogicalRaw !== null ? Number(startLogicalRaw) : null,
-                startPrice: Number(startPriceRaw),
-                origPoints: hit.drawing.points.map((p) => ({ ...p })),
-                preSnapshot: cloneDrawings(currentDrawings),
-                moved: false,
-              };
-              chart.applyOptions({
-                handleScroll: {
-                  pressedMouseMove: false,
-                  horzTouchDrag: false,
-                  vertTouchDrag: false,
-                },
-              });
-              try {
-                container.setPointerCapture(event.pointerId);
-              } catch {
-                // best-effort
-              }
-            }
-          }
-          return;
-        }
-      }
+			return () => {
+				if (fetchAbort === controller) fetchAbort = undefined;
+				controller.abort();
+			};
+		},
+	);
 
-      setSelectedDrawingId(null);
-      if (rulerState) {
-        rulerState = null;
-        primitive.setRuler(null);
-      }
-    };
+	// Sync primitive selection, visibility, and cursor
+	createEffect(
+		() => ({
+			selected: selectedDrawingId(),
+			visible: drawingsVisible(),
+			tool: activeTool(),
+		}),
+		({ selected, visible, tool }) => {
+			primitive.setSelection(selected, hoveredDrawingId);
+			primitive.setVisible(visible);
+			if (container) {
+				container.style.cursor = tool === "select" ? "" : "crosshair";
+			}
+		},
+	);
 
-    const handlePointerMove = (event: PointerEvent) => {
-      if (!chart || !container || !candlestickSeries) return;
-      const rect = container.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
-      const bypassMagnet = event.ctrlKey || event.metaKey;
+	const attach = (params: {
+		container: HTMLDivElement;
+		chart: IChartApi;
+		candlestickSeries: ISeriesApi<"Candlestick">;
+		rsiPane?: IPaneApi<Time>;
+		rsiSeries?: ISeriesApi<"Line">;
+	}) => {
+		container = params.container;
+		chart = params.chart;
+		candlestickSeries = params.candlestickSeries;
+		rsiPane = params.rsiPane;
+		rsiSeries = params.rsiSeries;
 
-      if (dragState && event.pointerId === dragState.pointerId) {
-        if (
-          !dragState.moved &&
-          Math.hypot(x - dragState.startX, y - dragState.startY) > 2
-        ) {
-          dragState.moved = true;
-        }
-        if (!dragState.moved) return;
+		primitive.setVisible(untrack(() => drawingsVisible()));
+		candlestickSeries.attachPrimitive(primitive);
 
-        const currentList = untrack(() => drawings());
-        const idx = currentList.findIndex((d) => d.id === dragState?.drawingId);
-        if (idx < 0) return;
-        const candles = options.getCandles();
-        const ivSec = getIntervalSeconds(untrack(() => options.getInterval()));
-        let nextPoints: DrawingPoint[];
+		const handlePointerDown = (event: PointerEvent) => {
+			if (!chart || !container || !candlestickSeries) return;
+			if (!event.isPrimary) return;
+			if (event.pointerType === "mouse" && event.button !== 0) return;
 
-        if (dragState.kind === "handle" && dragState.handleIndex >= 0) {
-          const res = pointerToAnchor(x, y, bypassMagnet);
-          if (!res) return;
-          primitive.setSnapPreview(res.snapped ? res.point : null);
-          nextPoints = dragState.origPoints.map((p, i) =>
-            i === dragState?.handleIndex ? res.point : { ...p },
-          );
-        } else {
-          primitive.setSnapPreview(null);
-          const currLogicalRaw = chart.timeScale().coordinateToLogical(x);
-          const currPriceRaw = candlestickSeries.coordinateToPrice(y);
-          if (currPriceRaw === null || !Number.isFinite(currPriceRaw)) return;
-          const deltaPrice = Number(currPriceRaw) - dragState.startPrice;
-          const deltaLogical =
-            currLogicalRaw !== null && dragState.startLogical !== null
-              ? Number(currLogicalRaw) - dragState.startLogical
-              : 0;
-          nextPoints = dragState.origPoints.map((p) => {
-            const baseLogical = timeToLogical(p.time, candles, ivSec);
-            const shiftedTime =
-              baseLogical !== null
-                ? (logicalToTime(baseLogical + deltaLogical, candles, ivSec) ??
-                  p.time)
-                : p.time;
-            return {
-              time: shiftedTime,
-              price: p.price + deltaPrice,
-            };
-          });
-        }
+			const rect = container.getBoundingClientRect();
+			const x = event.clientX - rect.left;
+			const y = event.clientY - rect.top;
+			const bounds = getPlotBounds();
+			if (x < 0 || x > bounds.width || y < 0 || y > bounds.height) return;
 
-        const nextList = [...currentList];
-        nextList[idx] = { ...currentList[idx], points: nextPoints };
-        setDrawings(nextList);
-        primitive.setDrawings(nextList);
-        return;
-      }
+			const tool = untrack(() => activeTool());
+			const bypassMagnet = event.ctrlKey || event.metaKey;
 
-      const tool = untrack(() => activeTool());
-      const bounds = getPlotBounds();
-      const insidePlot =
-        x >= 0 && x <= bounds.width && y >= 0 && y <= bounds.height;
+			if (tool === "ruler") {
+				const res = pointerToAnchor(x, y, bypassMagnet);
+				if (!res) return;
+				event.preventDefault();
+				event.stopPropagation();
+				if (!rulerState || rulerState.locked) {
+					rulerState = { start: res.point, end: res.point, locked: false };
+				} else {
+					rulerState = { ...rulerState, end: res.point, locked: true };
+					setSnapPreviewDedup(null);
+				}
+				primitive.setRuler(rulerState);
+				return;
+			}
 
-      if (draftDrawing) {
-        const res = pointerToAnchor(x, y, bypassMagnet);
-        if (!res) return;
-        primitive.setSnapPreview(res.snapped ? res.point : null);
-        draftDrawing = {
-          ...draftDrawing,
-          points: [draftDrawing.points[0], res.point],
-        };
-        primitive.setDraft(draftDrawing);
-        return;
-      }
+			if (tool === "hline") {
+				const res = pointerToAnchor(x, y, bypassMagnet);
+				if (!res) return;
+				event.preventDefault();
+				event.stopPropagation();
+				createAndSave("hline", [res.point]);
+				return;
+			}
 
-      if (rulerState && !rulerState.locked) {
-        const res = pointerToAnchor(x, y, bypassMagnet);
-        if (!res) return;
-        primitive.setSnapPreview(res.snapped ? res.point : null);
-        rulerState = { ...rulerState, end: res.point };
-        primitive.setRuler(rulerState);
-        return;
-      }
+			if (
+				tool === "trend" ||
+				tool === "ray" ||
+				tool === "rect" ||
+				tool === "fib"
+			) {
+				const res = pointerToAnchor(x, y, bypassMagnet);
+				if (!res) return;
+				event.preventDefault();
+				event.stopPropagation();
+				if (!draftDrawing) {
+					draftDrawing = {
+						id: "draft",
+						symbol: untrack(() => options.getSymbol()),
+						type: tool,
+						points: [res.point, res.point],
+						style: { ...DEFAULT_DRAWING_STYLE },
+						locked: false,
+					};
+					primitive.setDraft(draftDrawing);
+				} else {
+					const first = draftDrawing.points[0];
+					draftDrawing = null;
+					primitive.setDraft(null);
+					createAndSave(tool, [first, res.point]);
+				}
+				return;
+			}
 
-      // Show faint magnet snap indicator while aiming with a drawing tool
-      if (tool !== "select" && insidePlot) {
-        const res = pointerToAnchor(x, y, bypassMagnet);
-        primitive.setSnapPreview(res?.snapped ? res.point : null);
-        return;
-      }
-      primitive.setSnapPreview(null);
+			if (untrack(() => drawingsVisible())) {
+				const currentDrawings = untrack(() => drawings());
+				const hit = hitTestDrawings(
+					x,
+					y,
+					currentDrawings,
+					untrack(() => selectedDrawingId()),
+					projectPoint,
+					bounds.width,
+				);
+				if (hit) {
+					event.preventDefault();
+					event.stopPropagation();
+					rulerState = null;
+					primitive.setRuler(null);
+					setSelectedDrawingId(hit.drawing.id);
 
-      // Hover highlight in select mode
-      if (tool === "select" && untrack(() => drawingsVisible())) {
-        if (insidePlot) {
-          const hit = hitTestDrawings(
-            x,
-            y,
-            untrack(() => drawings()),
-            untrack(() => selectedDrawingId()),
-            projectPoint,
-            bounds.width,
-          );
-          const nextHover = hit?.drawing.id ?? null;
-          if (nextHover !== hoveredDrawingId) {
-            hoveredDrawingId = nextHover;
-            primitive.setSelection(
-              untrack(() => selectedDrawingId()),
-              hoveredDrawingId,
-            );
-          }
-          if (hit) {
-            container.style.cursor = hit.drawing.locked
-              ? "pointer"
-              : hit.kind === "handle"
-                ? "grab"
-                : "move";
-          } else {
-            container.style.cursor = "";
-          }
-        } else if (hoveredDrawingId !== null) {
-          hoveredDrawingId = null;
-          primitive.setSelection(
-            untrack(() => selectedDrawingId()),
-            null,
-          );
-          container.style.cursor = "";
-        }
-      }
-    };
+					if (!hit.drawing.locked) {
+						const startLogicalRaw = chart.timeScale().coordinateToLogical(x);
+						const startPriceRaw = candlestickSeries.coordinateToPrice(y);
+						if (startPriceRaw !== null && Number.isFinite(startPriceRaw)) {
+							dragState = {
+								drawingId: hit.drawing.id,
+								symbol: untrack(() => options.getSymbol()),
+								pointerId: event.pointerId,
+								kind: hit.kind,
+								handleIndex: hit.handleIndex,
+								startX: x,
+								startY: y,
+								startLogical:
+									startLogicalRaw !== null ? Number(startLogicalRaw) : null,
+								startPrice: Number(startPriceRaw),
+								origPoints: hit.drawing.points.map((p) => ({ ...p })),
+								preSnapshot: cloneDrawings(currentDrawings),
+								moved: false,
+							};
+							chart.applyOptions({
+								handleScroll: {
+									pressedMouseMove: false,
+									horzTouchDrag: false,
+									vertTouchDrag: false,
+								},
+							});
+							try {
+								container.setPointerCapture(event.pointerId);
+							} catch {
+								// best-effort
+							}
+						}
+					}
+					return;
+				}
+			}
 
-    const handlePointerUp = (event: PointerEvent) => {
-      if (!dragState || event.pointerId !== dragState.pointerId) return;
-      const finished = dragState;
-      dragState = undefined;
-      primitive.setSnapPreview(null);
-      if (chart) {
-        chart.applyOptions({
-          handleScroll: {
-            pressedMouseMove: true,
-            horzTouchDrag: true,
-            vertTouchDrag: false,
-          },
-        });
-      }
-      try {
-        container?.releasePointerCapture(finished.pointerId);
-      } catch {
-        // already released
-      }
-      if (finished.moved) {
-        const currentList = untrack(() => drawings());
-        const updated = currentList.find((d) => d.id === finished.drawingId);
-        if (updated) {
-          const symbol = untrack(() => options.getSymbol());
-          pushUndoSnapshot(finished.preSnapshot);
-          drawingsCache.set(symbol, cloneDrawings(currentList));
-          void persistUpdate(
-            updated,
-            { points: updated.points },
-            finished.preSnapshot,
-          );
-        }
-      }
-    };
+			setSelectedDrawingId(null);
+			if (rulerState) {
+				rulerState = null;
+				primitive.setRuler(null);
+			}
+		};
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const tag = target?.tagName;
-      if (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        target?.isContentEditable
-      ) {
-        return;
-      }
-      if (event.key === "Escape") {
-        primitive.setSnapPreview(null);
-        if (draftDrawing) {
-          draftDrawing = null;
-          primitive.setDraft(null);
-        }
-        if (rulerState) {
-          rulerState = null;
-          primitive.setRuler(null);
-        }
-        if (untrack(() => activeTool()) !== "select") {
-          setActiveTool("select");
-        } else if (untrack(() => selectedDrawingId())) {
-          setSelectedDrawingId(null);
-        }
-        return;
-      }
-      if (event.key === "Delete" || event.key === "Backspace") {
-        if (untrack(() => selectedDrawingId())) {
-          event.preventDefault();
-          deleteSelected();
-        }
-        return;
-      }
-      if (
-        (event.ctrlKey || event.metaKey) &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "z"
-      ) {
-        if (undoStack.length > 0) {
-          event.preventDefault();
-          undo();
-        }
-      }
-    };
+		const handlePointerMove = (event: PointerEvent) => {
+			if (!chart || !container || !candlestickSeries) return;
+			const rect = container.getBoundingClientRect();
+			const x = event.clientX - rect.left;
+			const y = event.clientY - rect.top;
+			const bypassMagnet = event.ctrlKey || event.metaKey;
 
-    container.addEventListener("pointerdown", handlePointerDown, {
-      capture: true,
-    });
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", handlePointerUp);
-    window.addEventListener("pointercancel", handlePointerUp);
-    window.addEventListener("keydown", handleKeyDown);
+			if (dragState && event.pointerId === dragState.pointerId) {
+				if (
+					!dragState.moved &&
+					Math.hypot(x - dragState.startX, y - dragState.startY) > 2
+				) {
+					dragState.moved = true;
+				}
+				if (!dragState.moved) return;
 
-    return () => {
-      fetchAbort?.abort();
-      fetchAbort = undefined;
-      primitive.setSnapPreview(null);
-      container?.removeEventListener("pointerdown", handlePointerDown, {
-        capture: true,
-      });
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", handlePointerUp);
-      window.removeEventListener("pointercancel", handlePointerUp);
-      window.removeEventListener("keydown", handleKeyDown);
-      chart = undefined;
-      candlestickSeries = undefined;
-      rsiPane = undefined;
-      rsiSeries = undefined;
-      container = undefined;
-    };
-  };
+				const currentList = untrack(() => drawings());
+				const idx = currentList.findIndex((d) => d.id === dragState?.drawingId);
+				if (idx < 0) return;
+				const candles = options.getCandles();
+				const ivSec = getIntervalSeconds(untrack(() => options.getInterval()));
+				let nextPoints: DrawingPoint[];
 
-  return {
-    activeTool,
-    magnetMode,
-    drawingsVisible,
-    drawings,
-    selectedDrawing,
-    undoCount,
-    selectTool,
-    cycleMagnetMode,
-    toggleVisible,
-    clearSelection,
-    updateSelectedStyle,
-    toggleSelectedLock,
-    deleteSelected,
-    clearAllForSymbol,
-    undo,
-    syncContext,
-    attach,
-  };
+				if (dragState.kind === "handle" && dragState.handleIndex >= 0) {
+					const res = pointerToAnchor(x, y, bypassMagnet);
+					if (!res) return;
+					setSnapPreviewDedup(res.snapped ? res.point : null);
+					nextPoints = dragState.origPoints.map((p, i) =>
+						i === dragState?.handleIndex ? res.point : { ...p },
+					);
+				} else {
+					setSnapPreviewDedup(null);
+					const currLogicalRaw = chart.timeScale().coordinateToLogical(x);
+					const currPriceRaw = candlestickSeries.coordinateToPrice(y);
+					if (currPriceRaw === null || !Number.isFinite(currPriceRaw)) return;
+					const deltaPrice = Number(currPriceRaw) - dragState.startPrice;
+					const deltaLogical =
+						currLogicalRaw !== null && dragState.startLogical !== null
+							? Number(currLogicalRaw) - dragState.startLogical
+							: 0;
+					nextPoints = dragState.origPoints.map((p) => {
+						const baseLogical = timeToLogical(p.time, candles, ivSec);
+						const shiftedTime =
+							baseLogical !== null
+								? (logicalToTime(baseLogical + deltaLogical, candles, ivSec) ??
+									p.time)
+								: p.time;
+						return {
+							time: shiftedTime,
+							price: p.price + deltaPrice,
+						};
+					});
+				}
+
+				const nextList = [...currentList];
+				nextList[idx] = { ...currentList[idx], points: nextPoints };
+				setDrawings(nextList);
+				primitive.setDrawings(nextList);
+				return;
+			}
+
+			const tool = untrack(() => activeTool());
+			const bounds = getPlotBounds();
+			const insidePlot =
+				x >= 0 && x <= bounds.width && y >= 0 && y <= bounds.height;
+
+			if (draftDrawing) {
+				const res = pointerToAnchor(x, y, bypassMagnet);
+				if (!res) return;
+				setSnapPreviewDedup(res.snapped ? res.point : null);
+				draftDrawing = {
+					...draftDrawing,
+					points: [draftDrawing.points[0], res.point],
+				};
+				primitive.setDraft(draftDrawing);
+				return;
+			}
+
+			if (rulerState && !rulerState.locked) {
+				const res = pointerToAnchor(x, y, bypassMagnet);
+				if (!res) return;
+				setSnapPreviewDedup(res.snapped ? res.point : null);
+				rulerState = { ...rulerState, end: res.point };
+				primitive.setRuler(rulerState);
+				return;
+			}
+
+			// Show faint magnet snap indicator while aiming with a drawing tool
+			if (tool !== "select" && insidePlot) {
+				const res = pointerToAnchor(x, y, bypassMagnet);
+				setSnapPreviewDedup(res?.snapped ? res.point : null);
+				return;
+			}
+			setSnapPreviewDedup(null);
+
+			// Hover highlight in select mode
+			if (tool === "select" && untrack(() => drawingsVisible())) {
+				if (insidePlot) {
+					const hit = hitTestDrawings(
+						x,
+						y,
+						untrack(() => drawings()),
+						untrack(() => selectedDrawingId()),
+						projectPoint,
+						bounds.width,
+					);
+					const nextHover = hit?.drawing.id ?? null;
+					if (nextHover !== hoveredDrawingId) {
+						hoveredDrawingId = nextHover;
+						primitive.setSelection(
+							untrack(() => selectedDrawingId()),
+							hoveredDrawingId,
+						);
+					}
+					if (hit) {
+						container.style.cursor = hit.drawing.locked
+							? "pointer"
+							: hit.kind === "handle"
+								? "grab"
+								: "move";
+					} else {
+						container.style.cursor = "";
+					}
+				} else if (hoveredDrawingId !== null) {
+					hoveredDrawingId = null;
+					primitive.setSelection(
+						untrack(() => selectedDrawingId()),
+						null,
+					);
+					container.style.cursor = "";
+				}
+			}
+		};
+
+		const handlePointerUp = (event: PointerEvent) => {
+			finishDrag(event.pointerId, false);
+		};
+
+		const handlePointerCancel = (event: PointerEvent) => {
+			finishDrag(event.pointerId, true);
+		};
+
+		const handleKeyDown = (event: KeyboardEvent) => {
+			const target = event.target as HTMLElement | null;
+			const tag = target?.tagName;
+			if (
+				tag === "INPUT" ||
+				tag === "TEXTAREA" ||
+				tag === "SELECT" ||
+				target?.isContentEditable
+			) {
+				return;
+			}
+			if (event.key === "Escape") {
+				setSnapPreviewDedup(null);
+				if (dragState) {
+					finishDrag(dragState.pointerId, true);
+					return;
+				}
+				if (draftDrawing) {
+					draftDrawing = null;
+					primitive.setDraft(null);
+				}
+				if (rulerState) {
+					rulerState = null;
+					primitive.setRuler(null);
+				}
+				if (untrack(() => activeTool()) !== "select") {
+					setActiveTool("select");
+				} else if (untrack(() => selectedDrawingId())) {
+					setSelectedDrawingId(null);
+				}
+				return;
+			}
+			if (event.key === "Delete" || event.key === "Backspace") {
+				if (untrack(() => selectedDrawingId())) {
+					event.preventDefault();
+					deleteSelected();
+				}
+				return;
+			}
+			if (
+				(event.ctrlKey || event.metaKey) &&
+				!event.shiftKey &&
+				event.key.toLowerCase() === "z"
+			) {
+				if (undoStack.length > 0) {
+					event.preventDefault();
+					undo();
+				}
+			}
+		};
+
+		container.addEventListener("pointerdown", handlePointerDown, {
+			capture: true,
+		});
+		window.addEventListener("pointermove", handlePointerMove);
+		window.addEventListener("pointerup", handlePointerUp);
+		window.addEventListener("pointercancel", handlePointerCancel);
+		window.addEventListener("keydown", handleKeyDown);
+
+		return () => {
+			if (dragState) {
+				finishDrag(dragState.pointerId, true);
+			}
+			fetchAbort?.abort();
+			fetchAbort = undefined;
+			draftDrawing = null;
+			rulerState = null;
+			hoveredDrawingId = null;
+			primitive.setDraft(null);
+			primitive.setRuler(null);
+			setSnapPreviewDedup(null);
+			if (container) {
+				container.style.cursor = "";
+			}
+			container?.removeEventListener("pointerdown", handlePointerDown, {
+				capture: true,
+			});
+			window.removeEventListener("pointermove", handlePointerMove);
+			window.removeEventListener("pointerup", handlePointerUp);
+			window.removeEventListener("pointercancel", handlePointerCancel);
+			window.removeEventListener("keydown", handleKeyDown);
+			chart = undefined;
+			candlestickSeries = undefined;
+			rsiPane = undefined;
+			rsiSeries = undefined;
+			container = undefined;
+		};
+	};
+
+	return {
+		activeTool,
+		magnetMode,
+		drawingsVisible,
+		drawings,
+		selectedDrawing,
+		undoCount,
+		selectTool,
+		cycleMagnetMode,
+		toggleVisible,
+		clearSelection,
+		updateSelectedStyle,
+		toggleSelectedLock,
+		deleteSelected,
+		clearAllForSymbol,
+		undo,
+		syncContext,
+		attach,
+	};
 }

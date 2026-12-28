@@ -1,5 +1,5 @@
 import { type Component, onSettled } from "solid-js";
-import { globalStore } from "../lib/store";
+import { getSettings } from "../lib/settings-client";
 
 const IconTerminal: Component<{ class?: string }> = (props) => (
 	<svg
@@ -19,53 +19,61 @@ const IconTerminal: Component<{ class?: string }> = (props) => (
 );
 
 const GlobalNav: Component = () => {
-	const { loadSettings, loadPortfolio } = globalStore;
-
 	onSettled(() => {
-		void loadSettings();
-		void loadPortfolio();
+		void getSettings().catch(() => {
+			// Settings fetch failures are handled by feature views.
+		});
 	});
 
 	return (
-		<nav class="sticky top-0 z-50 w-full bg-[var(--color-bg)]/88 backdrop-blur-md border-b border-[var(--color-border)]">
-			<div class="w-full px-4 sm:px-6 lg:px-8">
-				<div class="flex justify-between items-center h-16">
+		<nav class="sticky top-0 z-50 w-full bg-[#0e1017] border-b border-[#1c1f2b]">
+			<div class="w-full px-3 sm:px-6 lg:px-8">
+				<div class="flex justify-between items-center h-14 sm:h-16">
 					{/* Brand */}
-					<div class="flex items-center gap-3">
-						<a
-							href="/"
-							class="flex items-center gap-2.5 rounded-lg px-1.5 py-1 hover:opacity-90 transition-opacity duration-150 data-pending:opacity-60"
-						>
-							<div class="w-8 h-8 rounded-lg bg-[var(--color-surface-elevated)] border border-[var(--color-border)] flex items-center justify-center">
-								<IconTerminal class="w-4 h-4 text-indigo-400" />
-							</div>
-							<span class="hidden sm:block font-semibold text-xs tracking-[0.18em] text-slate-100 leading-none uppercase">
-								Homepage
-							</span>
-						</a>
-					</div>
+					<a
+						href="/"
+						aria-label="Chart terminal home"
+						class="flex items-center gap-2.5 rounded-[8px] px-1 py-1 hover:opacity-90 transition-opacity duration-100 data-pending:opacity-60 shrink-0"
+					>
+						<div class="w-8 h-8 rounded-[8px] bg-[#171a24] border border-[#2b3042] flex items-center justify-center">
+							<IconTerminal class="w-4 h-4 text-[#818cf8]" />
+						</div>
+						<span class="hidden sm:block font-semibold text-[12px] tracking-[0.16em] text-[#f1f5f9] leading-none uppercase">
+							Terminal
+						</span>
+					</a>
 
-					{/* Navigation Links */}
-					<div class="flex gap-1.5 sm:gap-2 items-center">
-						<a
-							href="/trade"
-							class="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] transition-[background-color,border-color,color,opacity] duration-150 data-active:bg-[var(--color-success-soft)] data-active:border-emerald-500/35 data-active:text-emerald-300 data-pending:opacity-60"
-						>
-							<span class="w-1.5 h-1.5 rounded-full bg-emerald-400/90" />
-							<span class="text-[11px] font-semibold uppercase tracking-[0.12em] leading-none">
-								Trade
-							</span>
-						</a>
+					{/* Navigation Links + Right Environment Label */}
+					<div class="flex h-full items-center gap-1 sm:gap-2">
+						<div class="flex h-full items-center gap-1 sm:gap-2">
+							<a
+								href="/trade"
+								class="relative -mb-px flex h-full items-center gap-1.5 px-2.5 sm:px-3.5 border-b-2 border-transparent text-[#94a3b8] hover:text-[#f1f5f9] transition-colors duration-100 data-active:border-[#6366f1] data-active:text-[#f1f5f9] data-pending:opacity-60"
+							>
+								<span class="w-1.5 h-1.5 rounded-full bg-[#00d68f]/90" />
+								<span class="text-[11px] font-semibold uppercase tracking-[0.12em] leading-none">
+									Trade
+								</span>
+							</a>
 
-						<a
-							href="/profile"
-							class="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] transition-[background-color,border-color,color,opacity] duration-150 data-active:bg-[var(--color-accent-soft)] data-active:border-indigo-500/35 data-active:text-indigo-300 data-pending:opacity-60"
-						>
-							<span class="w-1.5 h-1.5 rounded-full bg-indigo-400/90" />
-							<span class="text-[11px] font-semibold uppercase tracking-[0.12em] leading-none">
-								Portfolio
-							</span>
-						</a>
+							<a
+								href="/profile"
+								class="relative -mb-px flex h-full items-center gap-1.5 px-2.5 sm:px-3.5 border-b-2 border-transparent text-[#94a3b8] hover:text-[#f1f5f9] transition-colors duration-100 data-active:border-[#6366f1] data-active:text-[#f1f5f9] data-pending:opacity-60"
+							>
+								<span class="w-1.5 h-1.5 rounded-full bg-[#818cf8]/90" />
+								<span class="text-[11px] font-semibold uppercase tracking-[0.12em] leading-none">
+									Alerts
+								</span>
+							</a>
+						</div>
+
+						<div
+							class="hidden md:block w-px h-5 bg-[#1c1f2b] mx-1.5 shrink-0"
+							aria-hidden="true"
+						/>
+						<span class="hidden md:inline-flex items-center px-2 py-1 rounded-[6px] bg-[#12151f] border border-[#1c1f2b] font-mono text-[10px] font-medium uppercase tracking-[0.14em] text-[#64748b] leading-none shrink-0">
+							Hyperliquid Perp
+						</span>
 					</div>
 				</div>
 			</div>

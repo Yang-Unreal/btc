@@ -1,10 +1,21 @@
 import { Agent, type Dispatcher, ProxyAgent } from "undici";
 
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
-const CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
-// Keep the TLS connection to api.telegram.org warm so a notification never
-// pays for a TCP/TLS handshake (or a proxy CONNECT) before being delivered.
+// Keep TLS connections to api.telegram.org warm so notifications never pay for
+// a fresh TCP/TLS handshake (or proxy CONNECT) before delivery.
 const KEEP_ALIVE_MS = 10 * 60 * 1000;
+const SEND_TIMEOUT_MS = 10_000;
+const WARMUP_TIMEOUT_MS = 6_000;
+const MAX_ATTEMPTS = 3;
+const MAX_RETRY_AFTER_MS = 15_000;
+const ABORT_RETRY_AFTER_MS = 30_000;
+
+function botToken(): string {
+	return process.env.TELEGRAM_BOT_TOKEN || "";
+}
+
+function chatId(): string {
+	return process.env.TELEGRAM_CHAT_ID || "";
+}
 
 function proxyUrl(): string | undefined {
 	return (
@@ -26,7 +37,7 @@ function getDispatcher(): Dispatcher {
 	// when configured. Without a proxy, use a keep-alive agent.
 	const proxy = proxyUrl();
 	const options = {
-		connections: 1,
+		connections: 2,
 		keepAliveTimeout: KEEP_ALIVE_MS,
 		keepAliveMaxTimeout: KEEP_ALIVE_MS,
 	};
@@ -38,21 +49,31 @@ function getDispatcher(): Dispatcher {
 
 type TelegramFetchInit = RequestInit & { dispatcher: Dispatcher };
 
-function apiUrl(method: string): string {
-	return `https://api.telegram.org/bot${BOT_TOKEN}/${method}`;
+function apiUrl(token: string, method: string): string {
+	return `https://api.telegram.org/bot${token}/${method}`;
 }
 
-function telegramFetch(method: string, payload?: unknown): Promise<Response> {
-	const init: TelegramFetchInit = {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify(payload ?? {}),
-		dispatcher: getDispatcher(),
-	};
-	return fetch(apiUrl(method), init as RequestInit);
+async function telegramFetch(
+	token: string,
+	method: string,
+	timeoutMs: number,
+	payload?: unknown,
+): Promise<Response> {
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const init: TelegramFetchInit = {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(payload ?? {}),
+			signal: controller.signal,
+			dispatcher: getDispatcher(),
+		};
+		return await fetch(apiUrl(token, method), init as RequestInit);
+	} finally {
+		clearTimeout(timeout);
+	}
 }
-
-const MAX_ATTEMPTS = 3;
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,21 +81,23 @@ function sleep(ms: number): Promise<void> {
 
 /**
  * Sends a Telegram message. Returns false when not configured or when the
- * request failed; never throws, so callers can fire-and-forget on hot paths.
+ * request failed; never throws, so callers can safely fire-and-forget on hot paths.
  */
 export async function sendTelegramMessage(
 	message: string,
 	tag = "telegram",
 ): Promise<boolean> {
-	if (!BOT_TOKEN || !CHAT_ID) {
+	const token = botToken();
+	const targetChatId = chatId();
+	if (!token || !targetChatId) {
 		console.log(`[${tag}] Telegram not configured, skipping`);
 		return false;
 	}
 
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 		try {
-			const res = await telegramFetch("sendMessage", {
-				chat_id: CHAT_ID,
+			const res = await telegramFetch(token, "sendMessage", SEND_TIMEOUT_MS, {
+				chat_id: targetChatId,
 				text: message,
 				parse_mode: "HTML",
 			});
@@ -92,7 +115,20 @@ export async function sendTelegramMessage(
 					parameters?: { retry_after?: number };
 				};
 				const seconds = body.parameters?.retry_after;
-				if (typeof seconds === "number") retryAfterMs = seconds * 1000;
+				if (
+					typeof seconds === "number" &&
+					Number.isFinite(seconds) &&
+					seconds > 0
+				) {
+					const rawDelay = Math.round(seconds * 1000);
+					if (rawDelay > ABORT_RETRY_AFTER_MS) {
+						console.error(
+							`[${tag}] Telegram retry_after=${seconds}s exceeds abort threshold, skipping retry`,
+						);
+						return false;
+					}
+					retryAfterMs = Math.min(MAX_RETRY_AFTER_MS, rawDelay);
+				}
 			} catch {
 				// keep the default backoff
 			}
@@ -111,9 +147,10 @@ export async function sendTelegramMessage(
  * startup so the first alert is not slowed down by DNS/TLS setup.
  */
 export async function warmUpTelegram(tag = "telegram"): Promise<void> {
-	if (!BOT_TOKEN) return;
+	const token = botToken();
+	if (!token) return;
 	try {
-		const res = await telegramFetch("getMe");
+		const res = await telegramFetch(token, "getMe", WARMUP_TIMEOUT_MS);
 		await res.text();
 		if (!res.ok) {
 			console.error(`[${tag}] Telegram warm-up failed:`, res.status);

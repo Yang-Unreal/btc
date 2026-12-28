@@ -11,13 +11,28 @@ const g = globalThis as typeof globalThis & {
 if (!g[SERVER_SETUP_KEY]) {
 	g[SERVER_SETUP_KEY] = true;
 	// Background monitors talk to a remote DB/WS; a transient network failure
-	// in one of their timers must not take the dev server down.
+	// in one of their timers must not take the server down.
 	process.on("unhandledRejection", (reason) => {
-		console.error("[server] unhandled rejection:", reason);
+		console.error(
+			"[server] unhandled rejection:",
+			reason instanceof Error ? (reason.stack ?? reason.message) : reason,
+		);
 	});
-	startPriceAlertMonitor().catch(console.error);
-	startBigCandleMonitor();
+
+	if (process.env.DISABLE_MONITORS === "1") {
+		console.log(
+			"[server] DISABLE_MONITORS=1, skipping price-alerts & big-candle monitors",
+		);
+	} else {
+		startPriceAlertMonitor().catch((e) =>
+			console.error("[server] failed to start price alert monitor:", e),
+		);
+		startBigCandleMonitor();
+	}
+
 	// Fetch the Hyperliquid market list before the first visitor arrives, so
 	// opening the trade page never waits on the upstream round trip.
-	void warmMarketsCache();
+	warmMarketsCache().catch((e) =>
+		console.error("[server] markets cache warm-up failed:", e),
+	);
 }

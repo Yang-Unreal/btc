@@ -2,17 +2,27 @@ import { formatNotificationPrice } from "../lib/format";
 import { sendTelegramMessage, warmUpTelegram } from "../lib/telegram";
 import type { Interval } from "../lib/types";
 
+// Intentionally mainnet: chart & all alerts use Hyperliquid mainnet.
 const HL_API = "https://api.hyperliquid.xyz/info";
+const FETCH_TIMEOUT_MS = 10_000;
 const SYMBOL = process.env.BIG_CANDLE_SYMBOL || "BTC";
-const MULTIPLIER = Number.parseFloat(process.env.BIG_CANDLE_MULTIPLIER || "2");
-const COMPARE_CANDLES = Number.parseInt(
-	process.env.BIG_CANDLE_COMPARE || "3",
-	10,
+
+const rawMultiplier = Number.parseFloat(
+	process.env.BIG_CANDLE_MULTIPLIER || "2",
 );
-const ALERT_COOLDOWN_MS = Number.parseInt(
+const MULTIPLIER =
+	Number.isFinite(rawMultiplier) && rawMultiplier > 0 ? rawMultiplier : 2;
+
+const rawCompare = Number.parseInt(process.env.BIG_CANDLE_COMPARE || "3", 10);
+const COMPARE_CANDLES =
+	Number.isFinite(rawCompare) && rawCompare >= 1 ? rawCompare : 3;
+
+const rawCooldown = Number.parseInt(
 	process.env.BIG_CANDLE_COOLDOWN_MS || "0",
 	10,
 );
+const ALERT_COOLDOWN_MS =
+	Number.isFinite(rawCooldown) && rawCooldown >= 0 ? rawCooldown : 0;
 
 const TIMEFRAMES = (process.env.BIG_CANDLE_TIMEFRAMES || "15m,1h,4h,1d")
 	.split(",")
@@ -41,11 +51,12 @@ interface TimeframeState {
 	closedCandles: Candle[];
 	initialized: boolean;
 	lastAlertAt: number;
+	inFlight: boolean;
 }
 
 function intervalToMs(interval: string): number {
 	const num = Number.parseFloat(interval);
-	if (Number.isNaN(num)) return 60_000;
+	if (Number.isNaN(num) || num <= 0) return 60_000;
 	if (interval.endsWith("m")) return num * 60_000;
 	if (interval.endsWith("h")) return num * 3_600_000;
 	if (interval.endsWith("d")) return num * 86_400_000;
@@ -66,6 +77,7 @@ for (const tf of TIMEFRAMES) {
 		closedCandles: [],
 		initialized: false,
 		lastAlertAt: 0,
+		inFlight: false,
 	};
 }
 
@@ -77,37 +89,58 @@ async function fetchCandles(
 	const intervalMs = intervalToMs(interval);
 	const now = Date.now();
 	const startTime = now - intervalMs * limit;
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
-	const res = await fetch(HL_API, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			type: "candleSnapshot",
-			req: { coin: symbol, interval, startTime, endTime: now },
-		}),
-	});
+	try {
+		const res = await fetch(HL_API, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				type: "candleSnapshot",
+				req: { coin: symbol, interval, startTime, endTime: now },
+			}),
+			signal: controller.signal,
+		});
 
-	if (!res.ok) return [];
+		if (!res.ok) return [];
 
-	const raw: unknown = await res.json();
-	if (!Array.isArray(raw)) return [];
+		const raw: unknown = await res.json();
+		if (!Array.isArray(raw)) return [];
 
-	return (raw as HLCandle[])
-		.map((c): Candle => {
-			const open = parseFloat(c.o);
-			const close = parseFloat(c.c);
-			return {
-				ts: Math.floor(c.t / 1000),
-				closeTime: c.T,
+		const out: Candle[] = [];
+		for (const item of raw) {
+			if (!item || typeof item !== "object") continue;
+			const c = item as HLCandle;
+			const open = Number.parseFloat(c.o);
+			const close = Number.parseFloat(c.c);
+			const ts = Math.floor(c.t / 1000);
+			const closeTime = c.T;
+			if (
+				!Number.isFinite(open) ||
+				!Number.isFinite(close) ||
+				!Number.isFinite(ts) ||
+				!Number.isFinite(closeTime)
+			) {
+				continue;
+			}
+			out.push({
+				ts,
+				closeTime,
 				open,
 				close,
 				body: Math.abs(close - open),
-			};
-		})
-		.sort((a, b) => a.ts - b.ts);
+			});
+		}
+		out.sort((a, b) => a.ts - b.ts);
+		return out;
+	} finally {
+		clearTimeout(timeout);
+	}
 }
 
 function candlePercent(candle: Candle): number {
+	if (candle.open <= 0 || !Number.isFinite(candle.open)) return 0;
 	return (candle.body / candle.open) * 100;
 }
 
@@ -120,13 +153,12 @@ async function evaluateCandle(tf: string, candle: Candle): Promise<void> {
 	if (maxBody <= 0) return;
 
 	const ratio = candle.body / maxBody;
-	if (ratio < MULTIPLIER) return;
+	if (!Number.isFinite(ratio) || ratio < MULTIPLIER) return;
 
 	const now = Date.now();
-	if (now - state.lastAlertAt < ALERT_COOLDOWN_MS) {
+	if (ALERT_COOLDOWN_MS > 0 && now - state.lastAlertAt < ALERT_COOLDOWN_MS) {
 		return;
 	}
-	state.lastAlertAt = now;
 
 	const direction =
 		candle.close > candle.open ? "🔼 上升 (看涨)" : "🔽 下落 (看跌)";
@@ -137,9 +169,9 @@ async function evaluateCandle(tf: string, candle: Candle): Promise<void> {
 		.map((c) => `${candlePercent(c).toFixed(2)}%`)
 		.join(" / ");
 	const maxCandle = recent.reduce((m, c) => (c.body > m.body ? c : m));
-	const maxPct = ((maxBody / maxCandle.open) * 100).toFixed(2);
+	const maxPct = candlePercent(maxCandle).toFixed(2);
 
-	await sendTelegramMessage(
+	const sent = await sendTelegramMessage(
 		[
 			`🍯 <b>${SYMBOL} ${tf} 大蜡烛信号</b>`,
 			"",
@@ -154,53 +186,69 @@ async function evaluateCandle(tf: string, candle: Candle): Promise<void> {
 		].join("\n"),
 		"big-candle",
 	);
+
+	if (sent) {
+		state.lastAlertAt = now;
+	} else {
+		console.error(
+			`[big-candle] FAILED to deliver Telegram notification for ${SYMBOL} ${tf} ts=${candle.ts}`,
+		);
+	}
 }
 
 async function checkTimeframe(tf: string): Promise<void> {
 	const state = states[tf];
-	const now = Date.now();
+	if (state.inFlight) return;
+	state.inFlight = true;
 
-	let candles: Candle[];
 	try {
-		candles = await fetchCandles(SYMBOL, tf);
-	} catch (e) {
-		console.error(`[big-candle] ${tf} fetch error:`, e);
-		return;
-	}
+		const now = Date.now();
+		let candles: Candle[];
+		try {
+			candles = await fetchCandles(SYMBOL, tf);
+		} catch (e) {
+			console.error(`[big-candle] ${tf} fetch error:`, e);
+			return;
+		}
 
-	if (candles.length === 0) {
-		return;
-	}
+		if (candles.length === 0) return;
 
-	// Only candles whose close time has fully passed are "closed".
-	const closed = candles.filter((c) => c.closeTime <= now);
-	if (closed.length === 0) return;
+		// Only candles whose close time has fully passed are "closed".
+		const closed = candles.filter((c) => c.closeTime <= now);
+		if (closed.length === 0) return;
 
-	const known = new Set(state.closedCandles.map((c) => c.ts));
-	const newClosed = closed.filter((c) => !known.has(c.ts));
-
-	const merged = [...state.closedCandles, ...newClosed].sort(
-		(a, b) => a.ts - b.ts,
-	);
-	const seen = new Set<number>();
-	const deduped = merged.filter((c) => {
-		if (seen.has(c.ts)) return false;
-		seen.add(c.ts);
-		return true;
-	});
-	const bufferSize = Math.max(12, COMPARE_CANDLES + 4);
-	state.closedCandles = deduped.slice(-bufferSize);
-
-	if (!state.initialized) {
-		state.initialized = true;
-		console.log(
-			`[big-candle] ${tf} ${SYMBOL} baseline: ${state.closedCandles.length} closed candles (last ts ${state.closedCandles.at(-1)?.ts})`,
+		const known = new Set(state.closedCandles.map((c) => c.ts));
+		const newClosedMap = new Map<number, Candle>();
+		for (const c of closed) {
+			if (!known.has(c.ts)) {
+				newClosedMap.set(c.ts, c);
+			}
+		}
+		const newClosed = Array.from(newClosedMap.values()).sort(
+			(a, b) => a.ts - b.ts,
 		);
-		return;
-	}
 
-	for (const nc of newClosed) {
-		await evaluateCandle(tf, nc);
+		const mergedMap = new Map<number, Candle>();
+		for (const c of state.closedCandles) mergedMap.set(c.ts, c);
+		for (const c of newClosed) mergedMap.set(c.ts, c);
+		const bufferSize = Math.max(12, COMPARE_CANDLES + 4);
+		state.closedCandles = Array.from(mergedMap.values())
+			.sort((a, b) => a.ts - b.ts)
+			.slice(-bufferSize);
+
+		if (!state.initialized) {
+			state.initialized = true;
+			console.log(
+				`[big-candle] ${tf} ${SYMBOL} baseline: ${state.closedCandles.length} closed candles (last ts ${state.closedCandles.at(-1)?.ts})`,
+			);
+			return;
+		}
+
+		for (const nc of newClosed) {
+			await evaluateCandle(tf, nc);
+		}
+	} finally {
+		state.inFlight = false;
 	}
 }
 

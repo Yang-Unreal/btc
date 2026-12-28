@@ -12,7 +12,11 @@ const LIVE_HISTORY_STALE_MAX_AGE_MS = 2 * 60 * 1000;
 // Closed pagination pages are immutable, but still bound how long an upstream
 // outage may keep serving them.
 const PAGINATION_HISTORY_STALE_MAX_AGE_MS = 30 * 60 * 1000;
+const PAGINATION_BARS = 1000;
 const TAIL_MAX_COUNT = 500;
+const SYMBOL_PATTERN = /^[A-Za-z0-9:_-]{1,24}$/;
+const DIGITS_PATTERN = /^\d+$/;
+
 const FRESH_HEADERS = {
 	"Cache-Control": "no-store",
 	"X-History-Stale": "0",
@@ -63,11 +67,11 @@ interface HLCandle {
 function mapHLCandle(c: HLCandle): number[] {
 	return [
 		Math.floor(c.t / 1000), // convert ms → seconds (UTC timestamp)
-		parseFloat(c.o),
-		parseFloat(c.h),
-		parseFloat(c.l),
-		parseFloat(c.c),
-		parseFloat(c.v),
+		Number.parseFloat(c.o),
+		Number.parseFloat(c.h),
+		Number.parseFloat(c.l),
+		Number.parseFloat(c.c),
+		Number.parseFloat(c.v),
 	];
 }
 
@@ -82,7 +86,7 @@ function aggregateToWeekly(dailyCandles: number[][]): number[][] {
 		const date = new Date(dayTs);
 		const dayOfWeek = date.getUTCDay(); // 0=Sun, 1=Mon
 		const diff = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
-		const mondayTs = dayTs - diff * 86400000;
+		const mondayTs = dayTs - diff * 86_400_000;
 
 		if (!currentWeek || mondayTs !== currentWeekMondayTs) {
 			if (currentWeek) weekly.push(currentWeek);
@@ -188,8 +192,9 @@ async function fetchHLCandles(
 
 		const seen = new Set<number>();
 		const mapped: number[][] = [];
-		for (const item of data as HLCandle[]) {
-			const row = mapHLCandle(item);
+		for (const item of data) {
+			if (!item || typeof item !== "object") continue;
+			const row = mapHLCandle(item as HLCandle);
 			if (!row.every((value) => Number.isFinite(value))) continue;
 			if (seen.has(row[0])) continue;
 			seen.add(row[0]);
@@ -264,182 +269,224 @@ async function fetchHLCandlesWithRetry(
 
 export const GET: APIHandler = async ({ request }) => {
 	const url = new URL(request.url);
-	const interval = url.searchParams.get("interval") || "1h";
-	const currency = url.searchParams.get("currency") || "USD";
-	const symbol = url.searchParams.get("symbol") || "BTC";
-	const toParam = url.searchParams.get("to");
-	const rawTail = url.searchParams.get("tail");
-	const parsedTail = rawTail ? Number.parseInt(rawTail, 10) : Number.NaN;
-	const requestedTail = Number.isFinite(parsedTail)
-		? Math.min(TAIL_MAX_COUNT, Math.max(1, Math.floor(parsedTail)))
+	const rawInterval = url.searchParams.get("interval") ?? "1h";
+	const interval: Interval = Object.hasOwn(HL_INTERVAL_MAP, rawInterval)
+		? (rawInterval as Interval)
+		: "1h";
+
+	const symbol = (url.searchParams.get("symbol") ?? "BTC").trim();
+	if (!SYMBOL_PATTERN.test(symbol)) {
+		return jsonResponse({ error: "Invalid 'symbol' parameter" }, 400, {
+			"Cache-Control": "no-store",
+		});
+	}
+
+	const rawTo = url.searchParams.get("to")?.trim() ?? "";
+	let endTimeMs: number | null = null;
+	if (rawTo.length > 0) {
+		if (!DIGITS_PATTERN.test(rawTo)) {
+			return jsonResponse({ error: "Invalid 'to' parameter" }, 400, {
+				"Cache-Control": "no-store",
+			});
+		}
+		const parsedTo = Number(rawTo);
+		if (!Number.isSafeInteger(parsedTo) || parsedTo <= 0) {
+			return jsonResponse({ error: "Invalid 'to' parameter" }, 400, {
+				"Cache-Control": "no-store",
+			});
+		}
+		endTimeMs = parsedTo;
+	}
+
+	const rawTail = url.searchParams.get("tail")?.trim() ?? "";
+	const requestedTail = DIGITS_PATTERN.test(rawTail)
+		? Math.min(TAIL_MAX_COUNT, Math.max(1, Number.parseInt(rawTail, 10)))
 		: 0;
 
-	const hlIntervalMapping = HL_INTERVAL_MAP[interval as Interval] || "1h";
+	const hlIntervalMapping = HL_INTERVAL_MAP[interval];
 	const useAggregation = interval === "1w" || interval === "1M";
 	const hlInterval = useAggregation ? "1d" : hlIntervalMapping;
 
-	const isPaginationRequest = Boolean(toParam);
+	const isPaginationRequest = endTimeMs !== null;
 	const tailCount = isPaginationRequest ? 0 : requestedTail;
-	const windowKey = toParam
-		? toParam
+	const windowKey = isPaginationRequest
+		? String(endTimeMs)
 		: tailCount > 0
 			? `tail_${tailCount}`
 			: "latest";
-	const cacheKey = `history_hl_${symbol}_${currency}_${interval}_${windowKey}`;
+
+	// Currency is intentionally omitted because Hyperliquid candles are USD-denominated.
+	const cacheKey = `history_hl_${symbol}_${interval}_${windowKey}`;
 	const cacheTtlMs = isPaginationRequest
 		? CACHE_DURATIONS.HISTORICAL_DATA
 		: CACHE_DURATIONS.HISTORICAL_LIVE_DATA;
 	const staleMaxAgeMs = isPaginationRequest
 		? PAGINATION_HISTORY_STALE_MAX_AGE_MS
 		: LIVE_HISTORY_STALE_MAX_AGE_MS;
-	const cachedData = apiCache.get(cacheKey);
 
+	const cachedData = apiCache.get<number[][]>(cacheKey);
 	if (Array.isArray(cachedData) && cachedData.length > 0) {
 		return jsonResponse(cachedData);
 	}
 
 	try {
-		if (toParam) {
-			// Pagination mode: fetch one page (~200 candles) ending at toParam
-			const endTimeMs = parseInt(toParam, 10);
-			const intervalMs = intervalToMs(hlInterval);
-			const startTimeMs = Math.max(0, endTimeMs - intervalMs * 1000);
+		const freshData = await apiCache.coalesce<number[][]>(
+			cacheKey,
+			async () => {
+				if (endTimeMs !== null) {
+					// Pagination mode: fetch one page (~1000 candles) ending at endTimeMs.
+					const intervalMs = intervalToMs(hlInterval);
+					const startTimeMs = Math.max(
+						0,
+						endTimeMs - intervalMs * PAGINATION_BARS,
+					);
 
-			const pageData = await fetchHLCandlesWithRetry(
-				symbol,
-				hlInterval,
-				startTimeMs,
-				endTimeMs,
-				false,
-			);
-			// Exclude the candle at exactly endTime (it's the boundary from the previous fetch)
-			let filtered = pageData.filter(
-				(d) => d[0] < Math.floor(endTimeMs / 1000),
-			);
-
-			if (interval === "1w") {
-				filtered = aggregateToWeekly(filtered);
-			} else if (interval === "1M") {
-				filtered = aggregateToMonthly(filtered);
-			}
-
-			// An empty page is a valid end-of-history answer, but must never
-			// poison the cache (and failed fetches above throw before here).
-			if (filtered.length > 0) {
-				apiCache.set(cacheKey, filtered, cacheTtlMs);
-			}
-			return jsonResponse(filtered);
-		}
-
-		if (tailCount > 0) {
-			// Lightweight tail refresh for WS reconnect/gap recovery: only fetch
-			// the recent window instead of the full ~3000-candle history.
-			const now = Date.now();
-			const intervalMs = intervalToMs(hlInterval);
-			const baseMultiplier = interval === "1w" ? 7 : interval === "1M" ? 31 : 1;
-			const baseCount = Math.min(
-				3000,
-				tailCount * baseMultiplier + baseMultiplier + 1,
-			);
-			const startTimeMs = Math.max(0, now - intervalMs * baseCount);
-			let tailData = await fetchHLCandlesWithRetry(
-				symbol,
-				hlInterval,
-				startTimeMs,
-				now,
-				true,
-			);
-			if (interval === "1w") {
-				tailData = aggregateToWeekly(tailData);
-			} else if (interval === "1M") {
-				tailData = aggregateToMonthly(tailData);
-			}
-			if (tailData.length > tailCount) {
-				tailData = tailData.slice(-tailCount);
-			}
-			if (tailData.length === 0) {
-				throw new UpstreamHistoryError(
-					`No market data available for ${symbol}`,
-					{ retryable: true },
-				);
-			}
-			apiCache.set(cacheKey, tailData, cacheTtlMs);
-			return jsonResponse(tailData);
-		}
-
-		// Initial load: fetch ~3000 candles ending now
-		const now = Date.now();
-		const intervalMs = intervalToMs(hlInterval);
-		const startTimeMs = Math.max(0, now - intervalMs * 3000);
-
-		const mappedData = await fetchHLCandlesWithRetry(
-			symbol,
-			hlInterval,
-			startTimeMs,
-			now,
-			true,
-		);
-
-		// If fewer than 2000, try to supplement with older data
-		let finalData = mappedData;
-		if (finalData.length > 0 && finalData.length < 2000) {
-			const earliestMs = finalData[0][0] * 1000;
-			const needed = 3000 - finalData.length;
-			const pagesNeeded = Math.ceil(needed / 1000);
-
-			let olderData: number[][] = [];
-			let cursor = earliestMs;
-
-			for (let page = 0; page < pagesNeeded; page++) {
-				const pageStartMs = Math.max(0, cursor - intervalMs * 1000);
-				let pageData: number[][];
-				try {
-					pageData = await fetchHLCandlesWithRetry(
+					const pageData = await fetchHLCandlesWithRetry(
 						symbol,
 						hlInterval,
-						pageStartMs,
-						cursor,
+						startTimeMs,
+						endTimeMs,
 						false,
 					);
-				} catch {
-					// Older-page supplementation is best effort: keep the fresh
-					// page instead of failing the whole chart load.
-					break;
+					// Exclude the candle at exactly endTime (boundary from the previous fetch).
+					let filtered = pageData.filter(
+						(d) => d[0] < Math.floor(endTimeMs / 1000),
+					);
+
+					if (interval === "1w") {
+						filtered = aggregateToWeekly(filtered);
+					} else if (interval === "1M") {
+						filtered = aggregateToMonthly(filtered);
+					}
+
+					// An empty page is a valid end-of-history answer, but must never
+					// poison the cache (and failed fetches above throw before here).
+					if (filtered.length > 0) {
+						apiCache.set(cacheKey, filtered, cacheTtlMs, staleMaxAgeMs);
+					}
+					return filtered;
 				}
-				if (pageData.length === 0) break;
-				olderData = [...pageData, ...olderData];
-				cursor = pageData[0][0] * 1000;
-				if (pageData.length < 100) break; // stop if not returning enough data
-			}
 
-			if (olderData.length > 0) {
-				const combined = [...olderData, ...finalData];
-				// Deduplicate by timestamp
-				const seen = new Set<number>();
-				const deduped = combined.filter((d) => {
-					if (seen.has(d[0])) return false;
-					seen.add(d[0]);
-					return true;
-				});
-				deduped.sort((a, b) => a[0] - b[0]);
-				finalData = deduped;
-			}
-		}
+				if (tailCount > 0) {
+					// Lightweight tail refresh for WS reconnect/gap recovery: only fetch
+					// the recent window instead of the full ~3000-candle history.
+					const now = Date.now();
+					const intervalMs = intervalToMs(hlInterval);
+					const baseMultiplier =
+						interval === "1w" ? 7 : interval === "1M" ? 31 : 1;
+					const baseCount = Math.min(
+						3000,
+						tailCount * baseMultiplier + baseMultiplier + 1,
+					);
+					const startTimeMs = Math.max(0, now - intervalMs * baseCount);
+					let tailData = await fetchHLCandlesWithRetry(
+						symbol,
+						hlInterval,
+						startTimeMs,
+						now,
+						true,
+					);
+					if (interval === "1w") {
+						tailData = aggregateToWeekly(tailData);
+					} else if (interval === "1M") {
+						tailData = aggregateToMonthly(tailData);
+					}
+					if (tailData.length > tailCount) {
+						tailData = tailData.slice(-tailCount);
+					}
+					if (tailData.length === 0) {
+						throw new UpstreamHistoryError(
+							`No market data available for ${symbol}`,
+							{ retryable: true },
+						);
+					}
+					apiCache.set(cacheKey, tailData, cacheTtlMs, staleMaxAgeMs);
+					return tailData;
+				}
 
-		if (interval === "1w") {
-			finalData = aggregateToWeekly(finalData);
-		} else if (interval === "1M") {
-			finalData = aggregateToMonthly(finalData);
-		}
+				// Initial load: fetch ~3000 candles ending now.
+				const now = Date.now();
+				const intervalMs = intervalToMs(hlInterval);
+				const startTimeMs = Math.max(0, now - intervalMs * 3000);
 
-		if (finalData.length === 0) {
-			throw new UpstreamHistoryError(`No market data available for ${symbol}`, {
-				retryable: true,
-			});
-		}
+				const mappedData = await fetchHLCandlesWithRetry(
+					symbol,
+					hlInterval,
+					startTimeMs,
+					now,
+					true,
+				);
 
-		apiCache.set(cacheKey, finalData, cacheTtlMs);
-		return jsonResponse(finalData);
+				// If fewer than 2000, try to supplement with older data.
+				let finalData = mappedData;
+				if (finalData.length > 0 && finalData.length < 2000) {
+					const earliestMs = finalData[0][0] * 1000;
+					const needed = 3000 - finalData.length;
+					const pagesNeeded = Math.ceil(needed / PAGINATION_BARS);
+
+					const olderPages: number[][][] = [];
+					let cursor = earliestMs;
+
+					for (let page = 0; page < pagesNeeded; page++) {
+						const pageStartMs = Math.max(
+							0,
+							cursor - intervalMs * PAGINATION_BARS,
+						);
+						let pageData: number[][];
+						try {
+							pageData = await fetchHLCandlesWithRetry(
+								symbol,
+								hlInterval,
+								pageStartMs,
+								cursor,
+								false,
+							);
+						} catch {
+							// Older-page supplementation is best effort: keep the fresh
+							// page instead of failing the whole chart load.
+							break;
+						}
+						if (pageData.length === 0) break;
+						olderPages.push(pageData);
+						cursor = pageData[0][0] * 1000;
+						if (pageData.length < 100) break;
+					}
+
+					if (olderPages.length > 0) {
+						// Insert older pages first, then overwrite with fresher finalData so
+						// overlapping boundary timestamps always keep the newest candle values.
+						const byTime = new Map<number, number[]>();
+						for (let i = olderPages.length - 1; i >= 0; i--) {
+							for (const row of olderPages[i]) {
+								byTime.set(row[0], row);
+							}
+						}
+						for (const row of finalData) {
+							byTime.set(row[0], row);
+						}
+						finalData = Array.from(byTime.values()).sort((a, b) => a[0] - b[0]);
+					}
+				}
+
+				if (interval === "1w") {
+					finalData = aggregateToWeekly(finalData);
+				} else if (interval === "1M") {
+					finalData = aggregateToMonthly(finalData);
+				}
+
+				if (finalData.length === 0) {
+					throw new UpstreamHistoryError(
+						`No market data available for ${symbol}`,
+						{ retryable: true },
+					);
+				}
+
+				apiCache.set(cacheKey, finalData, cacheTtlMs, staleMaxAgeMs);
+				return finalData;
+			},
+		);
+
+		return jsonResponse(freshData);
 	} catch (error) {
 		console.error("Hyperliquid History API Error:", error);
 		const stale = apiCache.getStaleWithAge<number[][]>(cacheKey, staleMaxAgeMs);

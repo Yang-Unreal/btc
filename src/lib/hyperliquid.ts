@@ -1,9 +1,8 @@
+import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import {
-	ExchangeClient,
-	HttpTransport,
-	InfoClient,
-} from "@nktkas/hyperliquid";
-import { type AbstractWallet, getWalletAddress } from "@nktkas/hyperliquid/signing";
+	type AbstractWallet,
+	getWalletAddress,
+} from "@nktkas/hyperliquid/signing";
 import type { SymbolConverter } from "@nktkas/hyperliquid/utils";
 import { privateKeyToAccount } from "viem/accounts";
 
@@ -35,13 +34,6 @@ interface HLClients {
 let cached: HLClients | null = null;
 
 /**
- * Lazily build (and cache) the Hyperliquid clients.
- *
- * Throws a clear error at call time (not import time) when the private key is
- * missing, so SSR/route registration never crashes. The key is read from the
- * server environment only and is never exposed to the browser.
- */
-/**
  * Strip the noise that commonly leaks into `.env` values: surrounding quotes,
  * leading/trailing whitespace, and Windows CRLF line endings. Returns a
  * `0x`-prefixed hex string suitable for viem's `privateKeyToAccount`.
@@ -51,8 +43,13 @@ function normalizePrivateKey(raw: string): `0x${string}` {
 	// commonly sneak in via copy/paste or a BOM-prefixed .env file, then keep
 	// only hex digits. This makes the key tolerant of stray invisible noise
 	// while still guaranteeing a clean 64-char value.
-	const ascii = raw.replace(/[^\x00-\x7F]/g, "");
-	const body = ascii.trim().replace(/^0x/i, "").replace(/[^0-9a-fA-F]/g, "");
+	const ascii = Array.from(raw)
+		.filter((ch) => ch.charCodeAt(0) <= 0x7f)
+		.join("");
+	const body = ascii
+		.trim()
+		.replace(/^0x/i, "")
+		.replace(/[^0-9a-fA-F]/g, "");
 
 	if (body.length !== 64) {
 		throw new Error(
@@ -75,7 +72,12 @@ export function getHL(): HLClients {
 	const rawKey = envVar("HL_PRIVATE_KEY");
 	if (!rawKey) {
 		const available = Object.keys(process.env)
-			.filter((k) => k.includes("HL") || k.includes("HYPERLIQUID") || k.includes("PRIVATE"))
+			.filter(
+				(k) =>
+					k.includes("HL") ||
+					k.includes("HYPERLIQUID") ||
+					k.includes("PRIVATE"),
+			)
 			.sort()
 			.join(", ");
 		const hint = available
