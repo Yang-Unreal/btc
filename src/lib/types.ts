@@ -40,6 +40,7 @@ export interface DrawingStyle {
   lineStyle: DrawingLineStyle;
   fillOpacity?: number;
   showFill?: boolean;
+  showBorder?: boolean;
   fibRainbow?: boolean;
 }
 

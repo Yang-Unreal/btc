@@ -94,8 +94,8 @@ interface TooltipData {
 }
 
 const INDICATOR_KEYS = ["volume", "srChannel", "rsi"] as const;
-const VOLUME_UP_COLOR = "rgba(0, 214, 143, 0.34)";
-const VOLUME_DOWN_COLOR = "rgba(241, 61, 94, 0.34)";
+const VOLUME_UP_COLOR = "rgba(0, 214, 143, 0.36)";
+const VOLUME_DOWN_COLOR = "rgba(241, 61, 94, 0.36)";
 
 const DEFAULT_VISIBLE_BARS = 100;
 const DEFAULT_BAR_SPACING = 6;
@@ -509,14 +509,13 @@ export default function BTCChart() {
     });
     rsiSeries?.priceScale().applyOptions({
       autoScale: true,
-      scaleMargins: { top: 0.1, bottom: 0.1 },
+      scaleMargins: { top: 0.12, bottom: 0.12 },
     });
     extremesPrimitive?.refresh();
     setIsViewModified(false);
     scheduleResetButtonOffsetSync();
   };
 
-  // Reactively tune axis density, fonts & margins between mobile and desktop
   createEffect(
     () => ({ ready: chartReady(), compact: isCompact() }),
     ({ ready, compact }) => {
@@ -1803,11 +1802,11 @@ export default function BTCChart() {
     rsiSeries = chart.addSeries(
       LineSeries,
       {
-        color: "#818cf8",
-        lineWidth: 2,
+        color: "#a78bfa",
+        lineWidth: 1,
         priceScaleId: "right",
         crosshairMarkerVisible: true,
-        crosshairMarkerRadius: 3,
+        crosshairMarkerRadius: 2.5,
         priceLineVisible: false,
         lastValueVisible: true,
         priceFormat: {
@@ -1822,12 +1821,12 @@ export default function BTCChart() {
       1,
     );
     rsiSeries.priceScale().applyOptions({
-      scaleMargins: { top: 0.1, bottom: 0.1 },
+      scaleMargins: { top: 0.12, bottom: 0.12 },
       borderColor: "#1c1f2b",
     });
     rsiSeries.createPriceLine({
       price: 70,
-      color: "rgba(241, 61, 94, 0.38)",
+      color: "rgba(241, 61, 94, 0.48)",
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: false,
@@ -1835,7 +1834,7 @@ export default function BTCChart() {
     });
     rsiSeries.createPriceLine({
       price: 50,
-      color: "#1c1f2b",
+      color: "rgba(148, 163, 184, 0.28)",
       lineWidth: 1,
       lineStyle: LineStyle.Dotted,
       axisLabelVisible: false,
@@ -1843,7 +1842,7 @@ export default function BTCChart() {
     });
     rsiSeries.createPriceLine({
       price: 30,
-      color: "rgba(0, 214, 143, 0.38)",
+      color: "rgba(0, 214, 143, 0.48)",
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: false,
@@ -2120,7 +2119,6 @@ export default function BTCChart() {
       />
 
       <div class="flex items-stretch w-full">
-        {/* Desktop left vertical drawing rail */}
         <DrawingToolbar
           variant="rail"
           activeTool={drawingCtrl.activeTool()}
@@ -2141,7 +2139,6 @@ export default function BTCChart() {
         >
           <div ref={chartContainer} class="w-full h-full" />
 
-          {/* Desktop floating style bar (clears legend & right axis) */}
           <Show when={drawingCtrl.selectedDrawing()}>
             {(drawing) => (
               <DrawingStyleBar
@@ -2155,7 +2152,6 @@ export default function BTCChart() {
             )}
           </Show>
 
-          {/* Subtle floating Reset View button */}
           <Show
             when={
               chartReady() &&
@@ -2252,7 +2248,6 @@ export default function BTCChart() {
                 const summary = () => getLegendSummary(t());
                 return (
                   <>
-                    {/* Mobile compact legend */}
                     <div class="bg-[#171a24]/90 border border-[#1c1f2b] rounded-[6px] px-2 py-0.5 w-fit flex items-center gap-2 text-[11px] font-mono tabular-nums sm:hidden">
                       <span class="text-[#f1f5f9] font-medium">
                         {activeAsset().symbol}/USDC · {interval().toUpperCase()}
@@ -2263,7 +2258,6 @@ export default function BTCChart() {
                       </span>
                     </div>
 
-                    {/* Desktop OHLC legend */}
                     <div class="bg-[#171a24]/90 border border-[#1c1f2b] rounded-[6px] px-2.5 py-1 w-fit hidden flex-wrap items-center gap-x-3 text-[12px] leading-4 whitespace-nowrap tabular-nums sm:flex">
                       <span class="text-[#f1f5f9] font-medium">
                         {activeAsset().symbol}/USDC · {interval().toUpperCase()}{" "}
@@ -2296,19 +2290,20 @@ export default function BTCChart() {
                       </div>
                     </div>
 
+                    {/* Borderless SR swatches matching the borderless SR bands */}
                     <Show when={indicators().srChannel}>
                       <div class="bg-[#171a24]/90 border border-[#1c1f2b] rounded-[6px] px-2 py-0.5 w-fit flex items-center gap-2 font-mono text-[10px] leading-none tabular-nums sm:px-2.5 sm:gap-2.5 sm:text-[11px]">
                         <span class="text-[#f1f5f9] font-semibold">SR</span>
                         <span class="inline-flex items-center gap-1 text-[#94a3b8]">
-                          <span class="w-2 h-2 rounded-[2px] border border-[#f13d5e] bg-[#f13d5e]/20" />
+                          <span class="w-2 h-2 rounded-[2px] bg-[#f13d5e]/55" />
                           Res
                         </span>
                         <span class="inline-flex items-center gap-1 text-[#94a3b8]">
-                          <span class="w-2 h-2 rounded-[2px] border border-[#00d68f] bg-[#00d68f]/20" />
+                          <span class="w-2 h-2 rounded-[2px] bg-[#00d68f]/55" />
                           Sup
                         </span>
                         <span class="hidden sm:inline-flex items-center gap-1 text-[#94a3b8]">
-                          <span class="w-2 h-2 rounded-[2px] border border-[#64748b] bg-[#64748b]/20" />
+                          <span class="w-2 h-2 rounded-[2px] bg-[#94a3b8]/45" />
                           In
                         </span>
                       </div>
@@ -2335,7 +2330,6 @@ export default function BTCChart() {
         </div>
       </div>
 
-      {/* Mobile docked drawing toolbar strip */}
       <DrawingToolbar
         variant="strip"
         activeTool={drawingCtrl.activeTool()}
@@ -2350,7 +2344,6 @@ export default function BTCChart() {
         onClearAll={drawingCtrl.clearAllForSymbol}
       />
 
-      {/* Mobile docked selected-drawing style strip */}
       <Show when={drawingCtrl.selectedDrawing()}>
         {(drawing) => (
           <DrawingStyleBar

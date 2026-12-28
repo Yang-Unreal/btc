@@ -246,9 +246,9 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
           context.save();
           context.beginPath();
           context.arc(pt.x, pt.y, 5.5, 0, Math.PI * 2);
-          context.fillStyle = "rgba(245, 158, 11, 0.22)";
+          context.fillStyle = "rgba(245, 158, 11, 0.2)";
           context.fill();
-          context.lineWidth = 1.75;
+          context.lineWidth = 1.5;
           context.strokeStyle = "#f59e0b";
           context.stroke();
           context.restore();
@@ -265,10 +265,10 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   ): void {
     context.save();
     context.beginPath();
-    context.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+    context.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
     context.fillStyle = locked ? "#1e293b" : "#0e1017";
     context.fill();
-    context.lineWidth = 1.75;
+    context.lineWidth = 1.5;
     context.strokeStyle = locked ? "#94a3b8" : color;
     context.stroke();
     context.restore();
@@ -290,11 +290,12 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     const color = drawing.style.color || "#6366f1";
     const lineWidth = Math.max(
       1,
-      drawing.style.lineWidth + (isSelected || isHovered ? 0.5 : 0),
+      drawing.style.lineWidth + (isSelected || isHovered ? 0.4 : 0),
     );
     const dash = getDashPattern(drawing.style.lineStyle);
     const showFill = drawing.style.showFill !== false;
-    const baseFillOpacity = drawing.style.fillOpacity ?? 0.14;
+    const showBorder = drawing.style.showBorder !== false;
+    const baseFillOpacity = drawing.style.fillOpacity ?? 0.12;
 
     context.save();
     context.lineWidth = lineWidth;
@@ -319,7 +320,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       const tagY = Math.max(2, Math.min(paneHeight - tagH - 2, y - tagH / 2));
 
       roundedRectPath(context, tagX, tagY, tagW, tagH, 3);
-      context.fillStyle = hexToRgba(color, 0.92);
+      context.fillStyle = hexToRgba(color, 0.9);
       context.fill();
       context.fillStyle = "#f8fafc";
       context.textAlign = "left";
@@ -364,12 +365,30 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
         context.fillStyle = hexToRgba(color, baseFillOpacity);
         context.fillRect(x, y, w, h);
       }
-      context.strokeRect(
-        Math.round(x) + 0.5,
-        Math.round(y) + 0.5,
-        Math.round(w),
-        Math.round(h),
-      );
+      if (showBorder) {
+        context.strokeRect(
+          Math.round(x) + 0.5,
+          Math.round(y) + 0.5,
+          Math.round(w),
+          Math.round(h),
+        );
+      } else if (isSelected || isHovered || isDraft || !showFill) {
+        // Faint focus guide only while interacting (or if both fill & border are off)
+        context.save();
+        context.strokeStyle = hexToRgba(
+          color,
+          isSelected || isDraft ? 0.6 : 0.35,
+        );
+        context.lineWidth = 1;
+        context.setLineDash([4, 3]);
+        context.strokeRect(
+          Math.round(x) + 0.5,
+          Math.round(y) + 0.5,
+          Math.round(w),
+          Math.round(h),
+        );
+        context.restore();
+      }
     } else if (drawing.type === "fib") {
       const p1 = drawing.points[0].price;
       const p2 = drawing.points[1].price;
@@ -381,9 +400,8 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       const useRainbow = drawing.style.fibRainbow === true;
 
       if (series) {
-        // Subtle diagonal reference connector between the two swing points
         context.save();
-        context.strokeStyle = hexToRgba(color, 0.42);
+        context.strokeStyle = hexToRgba(color, 0.35);
         context.lineWidth = 1;
         context.setLineDash([4, 4]);
         context.beginPath();
@@ -405,16 +423,15 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
             const bandH = Math.abs(y - prevY);
             const isGolden = level.ratio === 0.618;
             const bandAlpha = isGolden
-              ? Math.min(0.22, baseFillOpacity * 1.35)
-              : Math.max(0.03, baseFillOpacity * 0.4);
+              ? Math.min(0.18, baseFillOpacity * 1.25)
+              : Math.max(0.025, baseFillOpacity * 0.38);
             context.fillStyle = hexToRgba(levelColor, bandAlpha);
             context.fillRect(minX, bandTop, spanX, bandH);
           }
           prevY = y;
 
-          // Honor user-chosen color, lineWidth, and lineStyle on ALL levels
           context.save();
-          context.strokeStyle = hexToRgba(levelColor, 0.92);
+          context.strokeStyle = hexToRgba(levelColor, 0.88);
           context.lineWidth = lineWidth;
           context.setLineDash(dash);
           context.beginPath();
@@ -464,7 +481,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
 
     const isUp = ruler.end.price >= ruler.start.price;
     const accent = isUp ? "#3b82f6" : "#f13d5e";
-    const fill = isUp ? "rgba(59, 130, 246, 0.16)" : "rgba(241, 61, 94, 0.16)";
+    const fill = isUp ? "rgba(59, 130, 246, 0.14)" : "rgba(241, 61, 94, 0.14)";
     const badgeBg = isUp
       ? "rgba(29, 78, 216, 0.94)"
       : "rgba(190, 18, 60, 0.94)";
@@ -479,7 +496,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     context.save();
     context.fillStyle = fill;
     context.fillRect(x, y, w, h);
-    context.strokeStyle = hexToRgba(accent, 0.72);
+    context.strokeStyle = hexToRgba(accent, 0.65);
     context.lineWidth = 1;
     context.strokeRect(
       Math.round(x) + 0.5,

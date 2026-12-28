@@ -70,7 +70,7 @@ const sanitizeStyle = (value: unknown): DrawingStyle => {
   const rawWidth = Number(raw.lineWidth);
   const lineWidth = Number.isFinite(rawWidth)
     ? Math.max(1, Math.min(4, Math.round(rawWidth)))
-    : 2;
+    : 1;
   const lineStyle =
     typeof raw.lineStyle === "string" &&
     VALID_LINE_STYLES.has(raw.lineStyle as DrawingLineStyle)
@@ -83,6 +83,9 @@ const sanitizeStyle = (value: unknown): DrawingStyle => {
   }
   if (typeof raw.showFill === "boolean") {
     style.showFill = raw.showFill;
+  }
+  if (typeof raw.showBorder === "boolean") {
+    style.showBorder = raw.showBorder;
   }
   if (typeof raw.fibRainbow === "boolean") {
     style.fibRainbow = raw.fibRainbow;

@@ -32,10 +32,11 @@ export const DRAWING_COLORS = [
 
 export const DEFAULT_DRAWING_STYLE: DrawingStyle = {
   color: "#6366f1",
-  lineWidth: 2,
+  lineWidth: 1,
   lineStyle: "solid",
-  fillOpacity: 0.14,
+  fillOpacity: 0.12,
   showFill: true,
+  showBorder: true,
   fibRainbow: false,
 };
 
@@ -119,10 +120,6 @@ const getLiveBarSpacing = (
   return Number.isFinite(optSpacing) && optSpacing > 0 ? optSpacing : 6;
 };
 
-/**
- * Convert a UTC timestamp (seconds) into a continuous logical index.
- * Used for bar-count measurement and shifting drawings when dragging body.
- */
 export const timeToLogical = (
   time: number,
   candles: readonly OhlcCandle[],
@@ -176,12 +173,6 @@ export const logicalToTime = (
   return Math.round(t0 + (t1 - t0) * frac);
 };
 
-/**
- * Pixel-exact time -> X coordinate mapping across ALL timeframes (both lower
- * and higher!). Interpolates strictly between two integer bar coordinates in
- * screen-pixel space so sub-bar timestamps (e.g. a 15m anchor viewed on 1h/4h)
- * never collapse onto the same bar.
- */
 export const timeToCoord = (
   time: number,
   candles: readonly OhlcCandle[],
@@ -226,10 +217,6 @@ export const timeToCoord = (
   return x0 ?? x1;
 };
 
-/**
- * X coordinate -> continuous UTC timestamp (seconds). Allows placing anchors
- * anywhere cleanly, including in the future right-offset whitespace.
- */
 export const coordToTime = (
   x: number,
   candles: readonly OhlcCandle[],
@@ -244,13 +231,6 @@ export const coordToTime = (
   return typeof direct === "number" && Number.isFinite(direct) ? direct : null;
 };
 
-/**
- * TradingView-style 3-mode magnet:
- * - "off":    Always free placement at rawPrice.
- * - "weak":   Snaps ONLY when cursor Y is within thresholdPx (16px) of an
- *             OHLC level on the hovered candle; free placement elsewhere.
- * - "strong": Always snaps to the nearest OHLC level on the hovered candle.
- */
 export const resolveMagnetSnap = (options: {
   rawPrice: number;
   pointerY: number;
@@ -374,7 +354,6 @@ export const hitTestDrawings = (
   const handleRadius = 10;
   const bodyTolerance = 7;
 
-  // Prefer handles on the currently selected drawing first
   if (selectedId) {
     const selected = drawings.find((d) => d.id === selectedId);
     if (selected) {
@@ -388,7 +367,6 @@ export const hitTestDrawings = (
     }
   }
 
-  // Scan topmost (latest) drawings first
   for (let dIdx = drawings.length - 1; dIdx >= 0; dIdx--) {
     const drawing = drawings[dIdx];
     const pts = drawing.points.map(project);

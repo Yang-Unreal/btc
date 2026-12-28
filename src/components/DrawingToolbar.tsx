@@ -138,7 +138,6 @@ export function DrawingToolbar(props: DrawingToolbarProps) {
         }
       />
 
-      {/* 3-mode Magnet: off -> weak -> strong */}
       <button
         type="button"
         data-testid="drawing-toggle-magnet"
@@ -176,7 +175,6 @@ export function DrawingToolbar(props: DrawingToolbarProps) {
         </Show>
       </button>
 
-      {/* Hide / Show all */}
       <button
         type="button"
         data-testid="drawing-toggle-visibility"
@@ -227,7 +225,6 @@ export function DrawingToolbar(props: DrawingToolbarProps) {
         </Show>
       </button>
 
-      {/* Undo */}
       <button
         type="button"
         data-testid="drawing-undo"
@@ -257,7 +254,6 @@ export function DrawingToolbar(props: DrawingToolbarProps) {
         </svg>
       </button>
 
-      {/* Clear all for current symbol */}
       <div class="relative shrink-0">
         <button
           type="button"
@@ -397,10 +393,11 @@ export function DrawingStyleBar(props: DrawingStyleBarProps) {
   ];
 
   const isDocked = () => props.variant === "docked";
-  const hasFill = () =>
-    props.drawing.type === "rect" || props.drawing.type === "fib";
+  const isRect = () => props.drawing.type === "rect";
+  const hasFill = () => isRect() || props.drawing.type === "fib";
   const isFib = () => props.drawing.type === "fib";
   const fillOn = () => props.drawing.style.showFill !== false;
+  const borderOn = () => props.drawing.style.showBorder !== false;
   const rainbowOn = () => props.drawing.style.fibRainbow === true;
 
   return (
@@ -470,7 +467,7 @@ export function DrawingStyleBar(props: DrawingStyleBarProps) {
 
       <div class="w-px h-4 bg-[#1c1f2b] shrink-0" aria-hidden="true" />
 
-      {/* Line Styles (crisp inline SVGs) */}
+      {/* Line Styles */}
       <div class="flex items-center gap-0.5 shrink-0">
         <For each={styles}>
           {(st) => (
@@ -508,6 +505,24 @@ export function DrawingStyleBar(props: DrawingStyleBarProps) {
           ]}
         >
           BG
+        </button>
+      </Show>
+
+      <Show when={isRect()}>
+        <button
+          type="button"
+          data-testid="drawing-toggle-border"
+          title={borderOn() ? "Hide rectangle border" : "Show rectangle border"}
+          aria-pressed={borderOn()}
+          onClick={() => props.onUpdateStyle({ showBorder: !borderOn() })}
+          class={[
+            "h-6 px-1.5 rounded-[6px] font-mono text-[11px] font-medium uppercase transition-colors duration-100 cursor-pointer shrink-0",
+            borderOn()
+              ? "bg-[#1e1f3a] text-[#c7d2fe]"
+              : "text-[#94a3b8] hover:text-[#f1f5f9]",
+          ]}
+        >
+          BD
         </button>
       </Show>
 
