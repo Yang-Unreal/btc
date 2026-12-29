@@ -137,6 +137,7 @@ const WS_CANDLE_STALL_MS = 20_000;
 const CANDLE_RESYNC_COOLDOWN_MS = 20_000;
 const BACKGROUND_RESYNC_MIN_MS = 3_000;
 const FOREGROUND_RECOVERY_THROTTLE_MS = 1_500;
+const TITLE_THROTTLE_MS = 500;
 const MAX_SUB_VOL_ENTRIES = 120;
 
 const formatAxisPrice = (price: number, compact: boolean): string => {
@@ -289,6 +290,12 @@ export default function BTCChart() {
   let axisSyncRafId: number | null = null;
   let lastLivePriceY: number | null = null;
   let lastPriceLineBullish: boolean | null = null;
+
+  let originalDocTitle = "";
+  let lastTabTitle = "";
+  let lastTabSymbol = "";
+  let lastTitleUpdateAt = 0;
+  let titleTrailingTimer: number | undefined;
 
   let srChannelPrimitive: SRChannelPrimitive | undefined;
   let extremesPrimitive: ExtremesPrimitive | undefined;
@@ -445,8 +452,8 @@ export default function BTCChart() {
     return snapshotAsset ?? SUPPORTED_ASSETS[0];
   })();
   const [activeAsset, setActiveAsset] = createSignal<AssetConfig>(initialAsset);
-  // Track the interval and symbol actually painted on the canvas so countdown
-  // and legend never flip early while a new fetch is still in flight.
+  // Track the interval and symbol actually painted on the canvas so countdown,
+  // legend, and tab title never flip early while a new fetch is still in flight.
   const [renderedInterval, setRenderedInterval] =
     createSignal<Interval>(bootInterval);
   const [renderedAssetSymbol, setRenderedAssetSymbol] = createSignal(
@@ -705,6 +712,45 @@ export default function BTCChart() {
         rsiPane.setHeight(getEffectiveRsiHeight(compact));
       }
       scheduleAxisSync();
+    },
+  );
+
+  // Mirror live price + rendered symbol into the browser tab title (price first
+  // so narrow tabs keep it visible), throttled to avoid tab-strip thrashing.
+  createEffect(
+    () => ({ price: currentPrice(), symbol: renderedAssetSymbol() }),
+    ({ price, symbol }) => {
+      if (typeof document === "undefined" || disposed) return;
+      if (!Number.isFinite(price) || price <= 0 || !symbol) return;
+
+      const nextTitle = `${formatCryptoPrice(price, "USD")} | ${symbol}`;
+      if (nextTitle === lastTabTitle && symbol === lastTabSymbol) return;
+
+      const applyTitle = () => {
+        if (disposed) return;
+        if (!originalDocTitle) originalDocTitle = document.title;
+        lastTabTitle = nextTitle;
+        lastTabSymbol = symbol;
+        lastTitleUpdateAt = Date.now();
+        if (document.title !== nextTitle) {
+          document.title = nextTitle;
+        }
+      };
+
+      if (titleTrailingTimer !== undefined) {
+        window.clearTimeout(titleTrailingTimer);
+        titleTrailingTimer = undefined;
+      }
+
+      const elapsed = Date.now() - lastTitleUpdateAt;
+      if (symbol !== lastTabSymbol || elapsed >= TITLE_THROTTLE_MS) {
+        applyTitle();
+      } else {
+        titleTrailingTimer = window.setTimeout(() => {
+          titleTrailingTimer = undefined;
+          applyTitle();
+        }, TITLE_THROTTLE_MS - elapsed);
+      }
     },
   );
 
@@ -1865,7 +1911,7 @@ export default function BTCChart() {
         lastLoadedInterval = iv;
         lastPriceLineBullish = null;
         // Commit rendered metadata in the same frame as setData() so
-        // countdown and legend always match the candles currently visible.
+        // countdown, legend, and tab title always match the visible candles.
         setRenderedAssetSymbol(asset.symbol);
         setRenderedInterval(iv);
         setCountdownText(formatCandleCountdown(iv, lastRenderedTs));
@@ -1923,6 +1969,8 @@ export default function BTCChart() {
 
   onSettled(() => {
     if (!chartContainer) return;
+    originalDocTitle = document.title;
+
     const errorHandler = (e: ErrorEvent) => {
       if (e instanceof ErrorEvent && e.message === "Object is disposed") {
         e.preventDefault();
@@ -2416,12 +2464,17 @@ export default function BTCChart() {
       if (axisSyncRafId !== null) cancelAnimationFrame(axisSyncRafId);
       if (loadMoreTimer) clearTimeout(loadMoreTimer);
       if (crosshairRafId !== null) cancelAnimationFrame(crosshairRafId);
+      if (titleTrailingTimer !== undefined)
+        window.clearTimeout(titleTrailingTimer);
       if (rsiHeightSaveTimer !== undefined)
         window.clearTimeout(rsiHeightSaveTimer);
       if (favoriteToastTimer !== undefined)
         window.clearTimeout(favoriteToastTimer);
       if (drawingToastTimer !== undefined)
         window.clearTimeout(drawingToastTimer);
+      if (originalDocTitle && document.title === lastTabTitle) {
+        document.title = originalDocTitle;
+      }
       srChannelPrimitive?.clear();
       extremesPrimitive?.setSuspended(true);
       srAttached = false;
