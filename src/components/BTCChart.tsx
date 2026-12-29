@@ -133,6 +133,10 @@ const MIN_BAR_SPACING = 0.5;
 const WS_PING_INTERVAL_MS = 25_000;
 const WS_STALE_TIMEOUT_MS = 70_000;
 const WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+const WS_CANDLE_STALL_MS = 20_000;
+const CANDLE_RESYNC_COOLDOWN_MS = 20_000;
+const BACKGROUND_RESYNC_MIN_MS = 3_000;
+const FOREGROUND_RECOVERY_THROTTLE_MS = 1_500;
 const MAX_SUB_VOL_ENTRIES = 120;
 
 const formatAxisPrice = (price: number, compact: boolean): string => {
@@ -297,6 +301,12 @@ export default function BTCChart() {
   let wsHandshakeTimer: number | undefined;
   let wsReconnectTimer: number | undefined;
   let wsLastActivityAt = 0;
+  let wsLastTradeAt = 0;
+  let wsLastCandleAt = 0;
+  let lastCandleResyncAt = 0;
+  let lastHiddenAt = 0;
+  let lastRecoveryAt = 0;
+  let restartCountdownFn: (() => void) | undefined;
   let wsReconnectAttempt = 0;
   let disposed = false;
   let loadingMoreRef = false;
@@ -317,6 +327,7 @@ export default function BTCChart() {
   let tailSyncAbort: AbortController | undefined;
   let tailSyncInFlight = false;
   let tailSyncPending = false;
+  let tailSyncPendingForce = false;
   let legendHoveredTime: number | null = null;
   let indicatorRafId: number | null = null;
   let errorScope: "history" | "pagination" = "history";
@@ -844,11 +855,13 @@ export default function BTCChart() {
         update();
         timer = window.setInterval(update, 1_000);
       };
+      restartCountdownFn = start;
       const onVisibility = () => (document.hidden ? stop() : start());
       if (document.hidden) update();
       else start();
       document.addEventListener("visibilitychange", onVisibility);
       return () => {
+        if (restartCountdownFn === start) restartCountdownFn = undefined;
         stop();
         document.removeEventListener("visibilitychange", onVisibility);
       };
@@ -1196,13 +1209,16 @@ export default function BTCChart() {
     tailSyncAbort = undefined;
     tailSyncInFlight = false;
     tailSyncPending = false;
+    tailSyncPendingForce = false;
     controller?.abort();
   };
 
-  const syncHistoryTail = async () => {
+  const syncHistoryTail = async (options?: { force?: boolean }) => {
     if (disposed) return;
+    const force = options?.force === true;
     if (tailSyncInFlight) {
       tailSyncPending = true;
+      if (force) tailSyncPendingForce = true;
       return;
     }
     const targetSymbol = lastLoadedSymbol;
@@ -1240,11 +1256,10 @@ export default function BTCChart() {
       ) {
         return;
       }
-      const merged = mergeTailCandles(
-        btcData,
-        result.data,
-        wsUpdateSeq !== wsSeqAtStart,
-      );
+      // On forced recovery (tab resume / stalled candle channel), let the
+      // authoritative REST snapshot replace a potentially stuck local bar.
+      const preferLocalLast = !force && wsUpdateSeq !== wsSeqAtStart;
+      const merged = mergeTailCandles(btcData, result.data, preferLocalLast);
       if (!merged) return;
       const timeScale = chart?.timeScale();
       const visibleRange = timeScale?.getVisibleLogicalRange();
@@ -1259,6 +1274,12 @@ export default function BTCChart() {
       );
       btcData = merged;
       lastRenderedTs = merged[merged.length - 1].time as number;
+      setCountdownText(
+        formatCandleCountdown(
+          untrack(() => renderedInterval()),
+          lastRenderedTs,
+        ),
+      );
       syncAllIndicators(true);
       drawingCtrl.syncContext();
       if (
@@ -1271,7 +1292,7 @@ export default function BTCChart() {
       }
       refreshHistoryCacheTail(`${targetInterval}:${targetSymbol}`, result.data);
       updateLegendToLatest(merged);
-      scheduleAxisSync();
+      syncAxisMetricsAndLiveBadge();
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return;
     } finally {
@@ -1279,8 +1300,10 @@ export default function BTCChart() {
         tailSyncAbort = undefined;
         tailSyncInFlight = false;
         if (tailSyncPending && !disposed) {
+          const nextForce = tailSyncPendingForce;
           tailSyncPending = false;
-          void syncHistoryTail();
+          tailSyncPendingForce = false;
+          void syncHistoryTail({ force: nextForce });
         }
       }
     }
@@ -1314,6 +1337,8 @@ export default function BTCChart() {
     wsCurrentInterval = "";
     wsCurrentChartInterval = "4h";
     wsLastActivityAt = 0;
+    wsLastTradeAt = 0;
+    wsLastCandleAt = 0;
     setWsConnected(false);
     cancelTailSync();
     closeSocketQuietly(socket);
@@ -1347,6 +1372,26 @@ export default function BTCChart() {
     scheduleWsReconnect();
   };
 
+  const isCandleStreamStalled = (now = Date.now()) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (wsLastCandleAt === 0 || wsLastTradeAt === 0) return false;
+    return (
+      wsLastTradeAt > wsLastCandleAt &&
+      now - wsLastCandleAt > WS_CANDLE_STALL_MS
+    );
+  };
+
+  const handleStalledCandleStream = (socket: WebSocket) => {
+    const now = Date.now();
+    if (now - lastCandleResyncAt < CANDLE_RESYNC_COOLDOWN_MS) return;
+    lastCandleResyncAt = now;
+    console.warn(
+      "[BTCChart] Candle stream stalled while trades are active; resyncing tail and recycling WS",
+    );
+    void syncHistoryTail({ force: true });
+    recycleStaleSocket(socket);
+  };
+
   const connectWebSocket = (
     activeInterval: Interval,
     assetConfig: AssetConfig,
@@ -1377,6 +1422,7 @@ export default function BTCChart() {
           subscription: { type: "candle", coin, interval: newInterval },
         });
         wsCurrentInterval = newInterval;
+        wsLastCandleAt = Date.now();
         lastSubVols.clear();
       }
       wsCurrentChartInterval = activeInterval;
@@ -1393,7 +1439,10 @@ export default function BTCChart() {
     wsCurrentAssetSymbol = coin;
     wsCurrentInterval = newInterval;
     wsCurrentChartInterval = activeInterval;
-    wsLastActivityAt = Date.now();
+    const nowInit = Date.now();
+    wsLastActivityAt = nowInit;
+    wsLastTradeAt = 0;
+    wsLastCandleAt = nowInit;
 
     wsHandshakeTimer = window.setTimeout(() => {
       if (ws !== socket) return;
@@ -1406,7 +1455,9 @@ export default function BTCChart() {
       if (ws !== socket) return;
       stopWsTimers();
       wsReconnectAttempt = 0;
-      wsLastActivityAt = Date.now();
+      const nowOpen = Date.now();
+      wsLastActivityAt = nowOpen;
+      wsLastCandleAt = nowOpen;
       setWsConnected(true);
       safeWsSend(socket, {
         method: "subscribe",
@@ -1418,13 +1469,18 @@ export default function BTCChart() {
       });
       wsPingInterval = window.setInterval(() => {
         if (ws !== socket) return;
-        if (Date.now() - wsLastActivityAt > WS_STALE_TIMEOUT_MS) {
+        const now = Date.now();
+        if (now - wsLastActivityAt > WS_STALE_TIMEOUT_MS) {
           recycleStaleSocket(socket);
+          return;
+        }
+        if (isCandleStreamStalled(now)) {
+          handleStalledCandleStream(socket);
           return;
         }
         safeWsSend(socket, { method: "ping" });
       }, WS_PING_INTERVAL_MS);
-      if (isReconnect) void syncHistoryTail();
+      if (isReconnect) void syncHistoryTail({ force: true });
     };
     socket.onclose = () => {
       if (ws !== socket) return;
@@ -1440,7 +1496,8 @@ export default function BTCChart() {
     };
     socket.onmessage = (event) => {
       if (ws !== socket) return;
-      wsLastActivityAt = Date.now();
+      const nowMsg = Date.now();
+      wsLastActivityAt = nowMsg;
       try {
         const msg = JSON.parse(event.data);
         if (
@@ -1461,13 +1518,18 @@ export default function BTCChart() {
           ) {
             return;
           }
-          const now = Date.now();
-          if (now - lastPriceUpdate > 200) {
+          wsLastTradeAt = nowMsg;
+          if (nowMsg - lastPriceUpdate > 200) {
             const lastTrade = msg.data[msg.data.length - 1];
             if (lastTrade?.coin === coin && lastTrade?.px) {
               setCurrentPrice(Number.parseFloat(lastTrade.px));
-              lastPriceUpdate = now;
+              lastPriceUpdate = nowMsg;
             }
+          }
+          // If trades keep streaming while candles freeze, recover automatically
+          // even without a tab switch or manual reload.
+          if (!document.hidden && isCandleStreamStalled(nowMsg)) {
+            handleStalledCandleStream(socket);
           }
           return;
         }
@@ -1484,6 +1546,7 @@ export default function BTCChart() {
           }
           const candles = Array.isArray(msg.data) ? msg.data : [msg.data];
           if (candles[0]?.isSnapshot) return;
+          wsLastCandleAt = nowMsg;
           let lastKnownTs =
             lastRenderedTs > 0
               ? lastRenderedTs
@@ -2239,20 +2302,57 @@ export default function BTCChart() {
       if (compact !== isCompact()) setIsCompact(compact);
       scheduleChartResize();
     };
-    const handleVisibilityChange = () => {
-      if (document.hidden) return;
+
+    const recoverFromBackground = () => {
+      if (disposed || document.hidden) return;
+      const now = Date.now();
+      const hiddenDurationMs = lastHiddenAt > 0 ? now - lastHiddenAt : 0;
+      lastHiddenAt = 0;
+
+      // Always immediately flush throttled updates and restart the countdown
+      // timer so timers/badges never stay frozen after tab or OS sleep.
+      restartCountdownFn?.();
       if (liveDirty) {
         cancelLiveUpdate();
         flushLiveUpdate();
+      } else {
+        syncAxisMetricsAndLiveBadge();
       }
-      // Recycle zombie sockets promptly after tab/device sleep.
-      if (
-        ws &&
-        wsLastActivityAt > 0 &&
-        Date.now() - wsLastActivityAt > WS_STALE_TIMEOUT_MS
-      ) {
-        recycleStaleSocket(ws);
+
+      if (now - lastRecoveryAt < FOREGROUND_RECOVERY_THROTTLE_MS) return;
+      lastRecoveryAt = now;
+
+      const iv = untrack(() => interval());
+      const asset = untrack(() => activeAsset());
+      const hasLoaded =
+        lastLoadedSymbol === asset.symbol && lastLoadedInterval === iv;
+      if (!hasLoaded) return;
+
+      const socketOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
+      const socketStale =
+        wsLastActivityAt > 0 && now - wsLastActivityAt > WS_STALE_TIMEOUT_MS;
+      const candleStalled = isCandleStreamStalled(now);
+      const needsResync =
+        hiddenDurationMs >= BACKGROUND_RESYNC_MIN_MS ||
+        !socketOpen ||
+        socketStale ||
+        candleStalled;
+
+      if (!socketOpen || socketStale || candleStalled) {
+        if (ws) recycleStaleSocket(ws);
+        else connectWebSocket(iv, asset, true);
       }
+      if (needsResync) {
+        void syncHistoryTail({ force: true });
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        lastHiddenAt = Date.now();
+        return;
+      }
+      recoverFromBackground();
     };
 
     handleResize();
@@ -2274,6 +2374,8 @@ export default function BTCChart() {
     window.addEventListener("pointerup", handlePanePointerUp);
     window.addEventListener("pointercancel", handlePanePointerUp);
     window.addEventListener("resize", handleResize);
+    window.addEventListener("focus", recoverFromBackground);
+    window.addEventListener("pageshow", recoverFromBackground);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     setChartReady(true);
     scheduleAxisSync();
@@ -2305,6 +2407,8 @@ export default function BTCChart() {
       window.removeEventListener("pointerup", handlePanePointerUp);
       window.removeEventListener("pointercancel", handlePanePointerUp);
       window.removeEventListener("resize", handleResize);
+      window.removeEventListener("focus", recoverFromBackground);
+      window.removeEventListener("pageshow", recoverFromBackground);
       window.removeEventListener("error", errorHandler);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       resizeObserver?.disconnect();
