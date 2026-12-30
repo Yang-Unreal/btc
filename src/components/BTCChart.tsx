@@ -2574,6 +2574,7 @@ export default function BTCChart() {
                 variant="floating"
                 drawing={drawing()}
                 onUpdateStyle={drawingCtrl.updateSelectedStyle}
+                onUpdatePrice={drawingCtrl.updateSelectedPrice}
                 onToggleLock={drawingCtrl.toggleSelectedLock}
                 onDelete={drawingCtrl.deleteSelected}
                 onClose={drawingCtrl.clearSelection}
@@ -2843,6 +2844,7 @@ export default function BTCChart() {
             variant="docked"
             drawing={drawing()}
             onUpdateStyle={drawingCtrl.updateSelectedStyle}
+            onUpdatePrice={drawingCtrl.updateSelectedPrice}
             onToggleLock={drawingCtrl.toggleSelectedLock}
             onDelete={drawingCtrl.deleteSelected}
             onClose={drawingCtrl.clearSelection}
